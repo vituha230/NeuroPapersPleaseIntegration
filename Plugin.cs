@@ -44,6 +44,8 @@ public class Plugin : BasePlugin
         Harmony.CreateAndPatchAll(typeof(Patches.ClockActionManager));
         Harmony.CreateAndPatchAll(typeof(Patches.SpeechContextPatch));
         Harmony.CreateAndPatchAll(typeof(Patches.CitationContextPatch));
+        Harmony.CreateAndPatchAll(typeof(Patches.EventContextPatch));
+        Harmony.CreateAndPatchAll(typeof(Patches.DayEndMenuManager));
         Harmony.CreateAndPatchAll(typeof(Patches.InspectionModeManager));
         Harmony.CreateAndPatchAll(typeof(Patches.RulebookActionManager));
         Harmony.CreateAndPatchAll(typeof(Patches.RulebookForceManager));

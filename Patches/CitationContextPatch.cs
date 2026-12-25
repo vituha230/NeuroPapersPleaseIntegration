@@ -10,6 +10,7 @@ namespace PapersPleaseIntegration.Patches
     {
         private static readonly Queue<string> pendingCitations = new();
         private static readonly HashSet<IntPtr> printingItems = new();
+        private static readonly HashSet<IntPtr> citationItems = new();
 
         [HarmonyPatch(typeof(Game::play.day.Day), "addCitation")]
         [HarmonyPostfix]
@@ -29,9 +30,10 @@ namespace PapersPleaseIntegration.Patches
 
             // Normally the citation is queued before its paper starts printing.
             // Also recognize a citation item if the native callback order differs.
-            if (pendingCitations.Count == 0 && !IsCitationItem(__instance))
+            if (pendingCitations.Count == 0 && !IsCitationName(__instance))
                 return;
 
+            citationItems.Add(__instance.Pointer);
             printingItems.Add(__instance.Pointer);
             Plugin.Log.LogInfo($"Citation print started: id={__instance.id}; idWithIndex={__instance.idWithIndex}; reveal={__instance.reveal}; pending={pendingCitations.Count}.");
         }
@@ -64,10 +66,32 @@ namespace PapersPleaseIntegration.Patches
                 item.reveal == Game::data.Reveal.PRINTTOP;
         }
 
-        private static bool IsCitationItem(Game::play.day.booth.DeskItem item)
+        internal static bool IsTrackedCitationItem(Game::play.day.booth.DeskItem item)
         {
-            string id = item.idWithIndex ?? item.id ?? string.Empty;
-            return id.IndexOf("citation", StringComparison.OrdinalIgnoreCase) >= 0;
+            return item != null && citationItems.Contains(item.Pointer);
+        }
+
+        internal static bool IsCitationId(string id)
+        {
+            return !string.IsNullOrWhiteSpace(id) &&
+                id.IndexOf("citation", StringComparison.OrdinalIgnoreCase) >= 0;
+        }
+
+        internal static bool IsCitationItem(Game::play.day.booth.DeskItem item)
+        {
+            if (item == null)
+                return false;
+
+            // The pointer set preserves provenance after printing finishes;
+            // print reveal also covers items seen before the callback order
+            // settles. The name check is only a fallback for old saves.
+            return citationItems.Contains(item.Pointer) || IsPrintReveal(item) ||
+                IsCitationName(item);
+        }
+
+        private static bool IsCitationName(Game::play.day.booth.DeskItem item)
+        {
+            return IsCitationId(item.idWithIndex ?? item.id ?? string.Empty);
         }
 
         private static string BuildText(string fallback, Game::data.Citation citation)

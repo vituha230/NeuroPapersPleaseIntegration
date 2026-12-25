@@ -56,11 +56,24 @@ namespace PapersPleaseIntegration.Patches
         private static readonly HashSet<IntPtr> busyPapers = new();
         private static IntPtr activeTravelerPointer;
         private static int activeDayId = -1;
+        private static IntPtr arrivalTravelerPointer;
+        private static int arrivalDayId = -1;
+        private static bool arrivalContextPending;
+        private static double arrivalContextStartedAt;
+        private static double arrivalContextReadySince = -1;
+        private static int arrivalContextLastDocumentCount = -1;
+        private static readonly HashSet<IntPtr> announcedArrivalPapers = new();
+        private static readonly HashSet<string> announcedItemIds = new();
+        private static bool additionalContextPending;
+        private static double additionalContextStartedAt;
+        private static double additionalContextReadySince = -1;
+        private static int additionalContextLastDocumentCount = -1;
 
         [HarmonyPatch(typeof(Game::play.day.booth.Booth), "update")]
         [HarmonyPostfix]
         private static void TrackDocuments(Game::play.day.booth.Booth __instance)
         {
+            TrackArrivalContext(__instance);
             Track(__instance);
         }
 
@@ -79,21 +92,7 @@ namespace PapersPleaseIntegration.Patches
                 return;
             }
 
-            var documents = new List<Game::play.day.booth.Paper>();
-            var node = booth.papers?.h;
-            for (int i = 0; node != null && i < 40; i++)
-            {
-                try
-                {
-                    var paper = ((Il2CppObjectBase)node.item).Cast<Game::play.day.booth.Paper>();
-                    if (paper.def?.fromTraveler == true || paper.def?.id == "Passport")
-                        documents.Add(paper);
-                }
-                catch (Exception)
-                {
-                }
-                node = node.next;
-            }
+            var documents = GetTravelerDocuments(booth);
 
             if (documents.Count == 0)
             {
@@ -126,6 +125,321 @@ namespace PapersPleaseIntegration.Patches
                 registeredActions.Add(action);
                 Plugin.Log.LogInfo($"Registered player action '{action.Name}'.");
             }
+        }
+
+        private static List<Game::play.day.booth.Paper> GetTravelerDocuments(
+            Game::play.day.booth.Booth booth, bool includeAdditional = false)
+        {
+            var documents = new List<Game::play.day.booth.Paper>();
+            var node = booth.papers?.h;
+            for (int i = 0; node != null && i < 40; i++)
+            {
+                try
+                {
+                    var paper = ((Il2CppObjectBase)node.item).Cast<Game::play.day.booth.Paper>();
+                    bool isCitation = CitationContextPatch.IsCitationItem(paper.deskItem);
+                    if (!isCitation &&
+                        (paper.def?.fromTraveler == true || paper.def?.id == "Passport" ||
+                         (includeAdditional && IsPotentialAdditionalTravellerPaper(paper))))
+                        documents.Add(paper);
+                }
+                catch (Exception)
+                {
+                }
+                node = node.next;
+            }
+            return documents;
+        }
+
+        private static bool IsPotentialAdditionalTravellerPaper(
+            Game::play.day.booth.Paper paper)
+        {
+            if (paper?.deskItem == null || string.IsNullOrWhiteSpace(paper.def?.id))
+                return false;
+
+            // Special traveller items can be movable papers without being
+            // inspectable or setting fromTraveler. Exclude the permanent
+            // booth papers so moving those does not create false arrivals.
+            switch (paper.def.id)
+            {
+                case "Rules":
+                case "Bulletin":
+                case "Transcript":
+                    return false;
+                default:
+                    return true;
+            }
+        }
+
+        private static void TrackArrivalContext(Game::play.day.booth.Booth booth)
+        {
+            if (booth?.day == null || booth.papers?.length <= 0)
+                return;
+
+            var documents = GetTravelerDocuments(booth, true);
+            IntPtr travelerPointer = booth.engine?.env?.traveler?.Pointer ?? IntPtr.Zero;
+            if (travelerPointer == IntPtr.Zero)
+                travelerPointer = booth.travelerEnt?.traveler?.Pointer ?? IntPtr.Zero;
+            if (travelerPointer == IntPtr.Zero && documents.Count > 0)
+                travelerPointer = documents[0].boothEnv?.traveler?.Pointer ?? IntPtr.Zero;
+            if (travelerPointer == IntPtr.Zero)
+                return;
+
+            if (arrivalDayId != booth.day.id || arrivalTravelerPointer != travelerPointer)
+            {
+                if (arrivalDayId != booth.day.id)
+                    announcedItemIds.Clear();
+
+                arrivalDayId = booth.day.id;
+                arrivalTravelerPointer = travelerPointer;
+                arrivalContextPending = true;
+                arrivalContextStartedAt = Time.realtimeSinceStartup;
+                arrivalContextReadySince = -1;
+                arrivalContextLastDocumentCount = -1;
+                announcedArrivalPapers.Clear();
+                additionalContextPending = false;
+                additionalContextStartedAt = 0;
+                additionalContextReadySince = -1;
+                additionalContextLastDocumentCount = -1;
+                Plugin.Log.LogInfo($"Traveller arrival context pending for day {arrivalDayId}.");
+            }
+
+            if (documents.Count == 0)
+                return;
+            if (!arrivalContextPending)
+            {
+                TrackAdditionalItems(documents);
+                return;
+            }
+
+            var initialPaperIds = GetInitialPaperIds(booth);
+            var arrivalDocuments = new List<Game::play.day.booth.Paper>();
+            if (initialPaperIds.Count == 0)
+            {
+                arrivalDocuments.AddRange(documents);
+            }
+            else
+            {
+                foreach (string id in initialPaperIds)
+                {
+                    var paper = documents.Find(item => MatchesInitialPaper(item, id));
+                    if (paper != null && !arrivalDocuments.Contains(paper))
+                        arrivalDocuments.Add(paper);
+                }
+            }
+
+            // A staying item can remain on the desk for later travellers.
+            // Remember its stable native definition ID so it is not announced
+            // again, while passport/traveller documents still arrive normally.
+            arrivalDocuments = arrivalDocuments.FindAll(paper =>
+                IsTravellerOriginPaper(paper) || !WasItemAnnounced(paper));
+
+            bool allExpectedPapersPresent = initialPaperIds.Count == 0 ||
+                initialPaperIds.TrueForAll(id => documents.Exists(item => MatchesInitialPaper(item, id)));
+            if (arrivalDocuments.Count == 0 && allExpectedPapersPresent)
+            {
+                arrivalContextPending = false;
+                TrackAdditionalItems(documents);
+                return;
+            }
+
+            bool ready = arrivalDocuments.Count > 0 && allExpectedPapersPresent &&
+                arrivalDocuments.TrueForAll(IsCounterReady);
+            double now = Time.realtimeSinceStartup;
+
+            if (arrivalContextLastDocumentCount != documents.Count)
+            {
+                arrivalContextLastDocumentCount = documents.Count;
+                arrivalContextReadySince = -1;
+            }
+            if (!ready)
+            {
+                arrivalContextReadySince = -1;
+            }
+            else
+            {
+                if (arrivalContextReadySince < 0)
+                    arrivalContextReadySince = now;
+            }
+
+            // Usually every initial paper is present in the native arrival
+            // callback. The timeout is a fallback for special travellers whose
+            // paper list does not match the normal document definitions.
+            bool timeoutFallback = now - arrivalContextStartedAt > 20f &&
+                arrivalDocuments.Count > 0 && arrivalDocuments.TrueForAll(IsCounterReady);
+            if (WebsocketConnection.Instance == null ||
+                (!timeoutFallback && (arrivalContextReadySince < 0 || now - arrivalContextReadySince < 0.35f)))
+                return;
+
+            string list = string.Join(", ", arrivalDocuments.ConvertAll(ArrivalDocumentName));
+            if (string.IsNullOrWhiteSpace(list))
+                return;
+
+            NeuroContext.Support($"Traveller put {list} on the counter");
+            foreach (var paper in arrivalDocuments)
+            {
+                announcedArrivalPapers.Add(paper.Pointer);
+                MarkItemAnnounced(paper);
+            }
+            arrivalContextPending = false;
+            Plugin.Log.LogInfo($"Traveller arrival context sent: {list}; initialPapers={initialPaperIds.Count}; timeoutFallback={timeoutFallback}.");
+        }
+
+        private static void TrackAdditionalItems(
+            List<Game::play.day.booth.Paper> documents)
+        {
+            var newPapers = documents.FindAll(paper =>
+                !announcedArrivalPapers.Contains(paper.Pointer) && !WasItemAnnounced(paper));
+            if (newPapers.Count == 0)
+            {
+                additionalContextPending = false;
+                additionalContextReadySince = -1;
+                return;
+            }
+
+            double now = Time.realtimeSinceStartup;
+            if (!additionalContextPending)
+            {
+                additionalContextPending = true;
+                additionalContextStartedAt = now;
+                additionalContextReadySince = -1;
+                additionalContextLastDocumentCount = -1;
+                Plugin.Log.LogInfo($"Additional traveller item context pending: {newPapers.Count} item(s).");
+            }
+
+            if (additionalContextLastDocumentCount != documents.Count)
+            {
+                additionalContextLastDocumentCount = documents.Count;
+                additionalContextReadySince = -1;
+            }
+
+            bool ready = newPapers.TrueForAll(IsCounterReady);
+            if (!ready)
+            {
+                additionalContextReadySince = -1;
+            }
+            else if (additionalContextReadySince < 0)
+            {
+                additionalContextReadySince = now;
+            }
+
+            bool timeoutFallback = now - additionalContextStartedAt > 20f && ready;
+            if (WebsocketConnection.Instance == null ||
+                (!timeoutFallback && (additionalContextReadySince < 0 ||
+                 now - additionalContextReadySince < 0.35f)))
+                return;
+
+            string list = string.Join(", ", newPapers.ConvertAll(ArrivalDocumentName));
+            if (string.IsNullOrWhiteSpace(list))
+                return;
+
+            NeuroContext.Support($"Traveller put {list} on the counter");
+            foreach (var paper in newPapers)
+            {
+                announcedArrivalPapers.Add(paper.Pointer);
+                MarkItemAnnounced(paper);
+            }
+            additionalContextPending = false;
+            Plugin.Log.LogInfo($"Additional traveller item context sent: {list}; timeoutFallback={timeoutFallback}.");
+        }
+
+        private static bool IsTravellerOriginPaper(Game::play.day.booth.Paper paper)
+        {
+            return paper.def?.fromTraveler == true || paper.def?.id == "Passport";
+        }
+
+        private static string ItemId(Game::play.day.booth.Paper paper)
+        {
+            return paper.def?.id ?? paper.idWithIndex ?? string.Empty;
+        }
+
+        private static bool WasItemAnnounced(Game::play.day.booth.Paper paper)
+        {
+            string id = ItemId(paper);
+            return !string.IsNullOrWhiteSpace(id) && announcedItemIds.Contains(id);
+        }
+
+        private static void MarkItemAnnounced(Game::play.day.booth.Paper paper)
+        {
+            string id = ItemId(paper);
+            if (!string.IsNullOrWhiteSpace(id))
+                announcedItemIds.Add(id);
+        }
+
+        private static List<string> GetInitialPaperIds(Game::play.day.booth.Booth booth)
+        {
+            var result = new List<string>();
+            try
+            {
+                var ids = booth.engine?.env?.traveler?.initialPaperIds;
+                if (ids == null)
+                    return result;
+                var node = ids.h;
+                for (int i = 0; node != null && i < 100; i++)
+                {
+                    string id = node.item?.ToString();
+                    if (!string.IsNullOrWhiteSpace(id) && !result.Contains(id))
+                        result.Add(id);
+                    node = node.next;
+                }
+            }
+            catch (Exception ex)
+            {
+                Plugin.Log.LogWarning($"Could not read traveller initial papers: {ex.Message}");
+            }
+            return result;
+        }
+
+        private static bool MatchesInitialPaper(Game::play.day.booth.Paper paper, string id)
+        {
+            if (paper == null || string.IsNullOrWhiteSpace(id))
+                return false;
+            string paperId = paper.def?.id;
+            if (string.Equals(paperId, id, StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(paper.idWithIndex, id, StringComparison.OrdinalIgnoreCase))
+                return true;
+
+            if (string.IsNullOrEmpty(paperId) ||
+                !id.StartsWith(paperId, StringComparison.OrdinalIgnoreCase) ||
+                id.Length <= paperId.Length)
+                return false;
+            for (int i = paperId.Length; i < id.Length; i++)
+            {
+                if (!char.IsDigit(id[i]))
+                    return false;
+            }
+            return true;
+        }
+
+        private static bool IsCounterReady(Game::play.day.booth.Paper paper)
+        {
+            var item = paper?.deskItem;
+            return item != null && item.visible &&
+                item.state == Game::data.DeskItemState.NORMAL;
+        }
+
+        private static string ArrivalDocumentName(Game::play.day.booth.Paper paper)
+        {
+            string id = paper.def?.id;
+            switch (id)
+            {
+                case "Passport": return "passport";
+                case "AccessPermit": return "access permit";
+                case "EntryPermit": return "entry permit";
+                case "IdCard": return "ID card";
+                case "IdSupplement": return "identity supplement";
+                case "WorkPermit": return "work pass";
+                case "DiplomaticAuth": return "diplomatic authorization";
+                case "AsylumGrant": return "grant of asylum";
+                case "VaccineCert": return "vaccine certificate";
+                case "VisaSlip": return "visa slip";
+                case "BizCard":
+                case "BusinessCard": return "business card";
+            }
+            if (string.IsNullOrWhiteSpace(id))
+                return "document";
+            return System.Text.RegularExpressions.Regex.Replace(
+                id, "([a-z0-9])([A-Z])", "$1 $2").ToLowerInvariant();
         }
 
         private static bool IsReusableInspection(Game::play.day.booth.Paper paper)

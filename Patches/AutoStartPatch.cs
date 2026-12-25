@@ -326,6 +326,9 @@ namespace PapersPleaseIntegration.Patches
 
             contextNews = screen;
             contextNewsDayId = screen.day.id;
+            // A new newspaper after sleep is a new autostart step. The first
+            // newspaper of the game must not leave newsStarted set forever.
+            newsStarted = false;
             NeuroContext.Newspaper(screen);
         }
 

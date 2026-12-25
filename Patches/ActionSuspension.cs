@@ -1,18 +1,61 @@
 namespace PapersPleaseIntegration.Patches
 {
-    // Temporarily removes the mod's normal player actions while a rulebook
-    // or inspection force owns the player's choices. The existing trackers
-    // rebuild their actions after Resume; handled/busy state is preserved.
+    // Temporarily removes the mod's normal player actions while a rulebook,
+    // inspection force, or native border event owns the player's choices.
+    // The existing trackers rebuild their actions after Resume; handled/busy
+    // state is preserved.
     internal static class ActionSuspension
     {
-        internal static bool IsSuspended { get; private set; }
+        private static bool forcedSessionSuspended;
+        private static bool eventSuspended;
+        private static bool dayEndSuspended;
+
+        internal static bool IsSuspended => forcedSessionSuspended || eventSuspended || dayEndSuspended;
 
         internal static void Suspend()
         {
-            if (IsSuspended)
+            if (forcedSessionSuspended)
                 return;
 
-            IsSuspended = true;
+            forcedSessionSuspended = true;
+            SuspendAll();
+        }
+
+        internal static void Resume()
+        {
+            if (!forcedSessionSuspended)
+                return;
+
+            forcedSessionSuspended = false;
+            RestoreIfNeeded();
+        }
+
+        internal static void SetEventSuspended(bool suspended)
+        {
+            if (eventSuspended == suspended)
+                return;
+
+            eventSuspended = suspended;
+            if (suspended)
+                SuspendAll();
+            else
+                RestoreIfNeeded();
+        }
+
+        internal static void SetDayEndSuspended(bool suspended)
+        {
+            if (dayEndSuspended == suspended)
+                return;
+
+            dayEndSuspended = suspended;
+            if (suspended)
+                SuspendAll();
+            else
+                RestoreIfNeeded();
+        }
+
+        private static void SuspendAll()
+        {
             DocumentActionManager.Suspend();
             StampActionManager.Suspend();
             GiveBackActionManager.Suspend();
@@ -20,20 +63,19 @@ namespace PapersPleaseIntegration.Patches
             ClockActionManager.Suspend();
             RulebookActionManager.Suspend();
             InspectionModeManager.Suspend();
-            Plugin.Log.LogInfo("Suspended normal player actions while a forced session is active.");
+            Plugin.Log.LogInfo("Suspended normal player actions while a forced session, border event, or day-end screen is active.");
         }
 
-        internal static void Resume()
+        private static void RestoreIfNeeded()
         {
-            if (!IsSuspended)
+            if (IsSuspended)
                 return;
 
-            IsSuspended = false;
             // Start day has no general Booth.update registration pass, so give
             // it an explicit opportunity to restore its appropriate action.
             StartDayActionManager.Resume();
             ClockActionManager.Resume();
-            Plugin.Log.LogInfo("Restored normal player actions after the forced session ended.");
+            Plugin.Log.LogInfo("Restored normal player actions after the forced session, border event, or day-end screen ended.");
         }
     }
 }

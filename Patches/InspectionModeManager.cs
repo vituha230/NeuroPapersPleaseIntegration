@@ -54,6 +54,25 @@ namespace PapersPleaseIntegration.Patches
         }
     }
 
+    internal sealed class InspectionCancelAction : NeuroAction
+    {
+        public override string Name => "Cancel";
+        protected override string Description => "Exit inspection mode without comparing.";
+        protected override JsonSchema Schema => null;
+
+        protected override ExecutionResult Validate(ActionJData actionData)
+        {
+            return InspectionModeManager.CanCancel()
+                ? ExecutionResult.Success("Processing...")
+                : ExecutionResult.Failure("This inspection choice is no longer available.");
+        }
+
+        protected override void Execute()
+        {
+            InspectionModeManager.Cancel();
+        }
+    }
+
     internal sealed class InspectionDecisionAction : NeuroAction
     {
         private readonly string decision;
@@ -447,6 +466,7 @@ namespace PapersPleaseIntegration.Patches
             var items = new List<InspectionItem>();
             var keys = new HashSet<string>();
             var names = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            int citationsExcluded = 0;
 
             void AddInspectable(Il2CppObjectBase value)
             {
@@ -458,6 +478,11 @@ namespace PapersPleaseIntegration.Patches
                     if (inspectable == null || !inspectable.selectable ||
                         string.IsNullOrWhiteSpace(inspectable.factPath))
                         return;
+                    if (IsCitationInspectable(booth, inspectable))
+                    {
+                        citationsExcluded++;
+                        return;
+                    }
 
                     string key = ItemKey(inspectable);
                     if (!keys.Add(key))
@@ -500,8 +525,49 @@ namespace PapersPleaseIntegration.Patches
                 Plugin.Log.LogWarning($"Could not read rulebook inspectables: {ex.Message}");
             }
 
-            Plugin.Log.LogInfo($"Inspection mode found {items.Count} selectable items (booth={boothItemCount}, book={items.Count - boothItemCount}); uiOpen={ui?.get_open()}; bookPage={rulebook?.get_pageId()}.");
+            Plugin.Log.LogInfo($"Inspection mode found {items.Count} selectable items (booth={boothItemCount}, book={items.Count - boothItemCount}, citationsExcluded={citationsExcluded}); uiOpen={ui?.get_open()}; bookPage={rulebook?.get_pageId()}.");
             return items;
+        }
+
+        private static bool IsCitationInspectable(
+            Game::play.day.booth.Booth booth,
+            Game::play.day.booth.Inspectable inspectable)
+        {
+            string factPath = inspectable.factPath ?? string.Empty;
+            string root = factPath.Split('/')[0];
+
+            // Citation papers use paths such as Citation or Citation_1.
+            // The name fallback also covers saves where provenance was not
+            // tracked before inspection mode was opened.
+            if (CitationContextPatch.IsCitationId(factPath) ||
+                CitationContextPatch.IsCitationId(root))
+                return true;
+
+            // Prefer native provenance when the citation ID is not obvious.
+            // Only tracked citations are used here; IsCitationItem also has
+            // a broad print-reveal fallback intended for arrival filtering.
+            var node = booth?.papers?.h;
+            for (int i = 0; node != null && i < 40; i++)
+            {
+                try
+                {
+                    var paper = ((Il2CppObjectBase)node.item)
+                        .Cast<Game::play.day.booth.Paper>();
+                    if (CitationContextPatch.IsTrackedCitationItem(paper?.deskItem))
+                    {
+                        string itemId = paper.deskItem.idWithIndex ?? paper.deskItem.id;
+                        string definitionId = paper.def?.id;
+                        if (string.Equals(root, itemId, StringComparison.OrdinalIgnoreCase) ||
+                            string.Equals(root, definitionId, StringComparison.OrdinalIgnoreCase))
+                            return true;
+                    }
+                }
+                catch (Exception)
+                {
+                }
+                node = node.next;
+            }
+            return false;
         }
 
         private static string ItemKey(Game::play.day.booth.Inspectable item)
@@ -550,6 +616,7 @@ namespace PapersPleaseIntegration.Patches
                 currentWindow = ActionWindow.Create(windowHost);
                 foreach (InspectionItem item in currentItems)
                     currentWindow.AddAction(new InspectionChoiceAction(item));
+                currentWindow.AddAction(new InspectionCancelAction());
 
                 currentWindow.SetForce(() => false, message, state, true,
                     ActionsForce.Priority.High);
@@ -574,6 +641,36 @@ namespace PapersPleaseIntegration.Patches
 
             bool available = currentItems.Exists(x => x.Key == item.Key);
             return available && (firstItem == null || firstItem.Key != item.Key);
+        }
+
+        internal static bool CanCancel()
+        {
+            // A successful NeuroSDK action ends its ActionWindow during
+            // Validate(), before Execute() runs. Do not require the window to
+            // still be active here, or Cancel rejects itself at execution time.
+            return sessionActive && !choiceBusy && !decisionActive && activeUi != null;
+        }
+
+        internal static void Cancel()
+        {
+            if (!CanCancel())
+                return;
+
+            choiceBusy = true;
+            int generation = ++choiceGeneration;
+            Plugin.Log.LogInfo($"Inspection cancel requested; nativeOpen={activeUi?.get_open()}.");
+            EnsureCoroutineHost();
+            MainThreadUtil.Instance.StartCoroutine(CancelAfterChoice(generation));
+        }
+
+        private static IEnumerator CancelAfterChoice(int generation)
+        {
+            // Let ActionWindowResponse finish the successful choice first,
+            // then use the same native close and action-restoration path as
+            // the discrepancy force's Do nothing option.
+            yield return new WaitForSecondsRealtime(0.1f);
+            if (IsCurrent(generation))
+                Finish();
         }
 
         internal static void Choose(InspectionItem item)
@@ -957,9 +1054,15 @@ namespace PapersPleaseIntegration.Patches
         private static void Finish()
         {
             var ui = activeUi;
+            bool wasOpen = ui?.get_open() == true;
             EndSession();
             if (ui != null)
+            {
+                // Use the native close property, just as Do nothing does;
+                // interrogation instead lets its own button close the UI.
                 ui.set_open(false);
+                Plugin.Log.LogInfo($"Inspection close invoked; wasOpen={wasOpen}; nowOpen={ui.get_open()}.");
+            }
         }
 
         private static void EndSession()

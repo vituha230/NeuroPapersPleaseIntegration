@@ -47,6 +47,8 @@ namespace PapersPleaseIntegration.Patches
         {
             if (string.IsNullOrWhiteSpace(id))
                 return "document";
+            if (string.Equals(id, "Passport", StringComparison.OrdinalIgnoreCase))
+                return "visa";
             return char.ToLowerInvariant(id[0]) + id.Substring(1);
         }
     }

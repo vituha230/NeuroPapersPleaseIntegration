@@ -145,6 +145,7 @@ namespace PapersPleaseIntegration.Patches
                 }
             }
 
+            bool isPassport = string.Equals(paper.def.id, "Passport", StringComparison.OrdinalIgnoreCase);
             var parts = new List<string>();
             foreach (string path in paths)
             {
@@ -156,10 +157,13 @@ namespace PapersPleaseIntegration.Patches
                     continue;
 
                 string field = path.Substring(prefix.Length);
+                if (isPassport && string.Equals(field, "Face", StringComparison.OrdinalIgnoreCase) &&
+                    !string.Equals(text.Trim(), "VALID", StringComparison.OrdinalIgnoreCase))
+                    text = "DOESNT MATCH";
                 parts.Add($"{FriendlyField(field)}: {text}");
             }
 
-            if (string.Equals(paper.def.id, "Passport", StringComparison.OrdinalIgnoreCase))
+            if (isPassport)
             {
                 string country = paper.def?.nation;
                 if (string.IsNullOrWhiteSpace(country))
