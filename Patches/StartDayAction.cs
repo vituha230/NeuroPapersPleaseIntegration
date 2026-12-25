@@ -70,8 +70,33 @@ namespace PapersPleaseIntegration.Patches
         [HarmonyPostfix]
         private static void TrackBorder(Game::play.day.border.Border __instance)
         {
-            if (__instance?.booth?.day != null)
-                activeBorder = __instance;
+            if (__instance?.booth?.day == null)
+                return;
+
+            activeBorder = __instance;
+            int dayId = __instance.booth.day.id;
+            if (!ActionSuspension.IsSuspended &&
+                (completedDayId == dayId || GiveBackActionManager.IsAwaitingNextTraveler))
+            {
+                // Native readiness can become true after the one-shot Resume
+                // call. Retry here so inspection/rulebook forces cannot leave
+                // the player without a way to call the next traveller.
+                RegisterNextTraveller(__instance.booth);
+            }
+        }
+
+        [HarmonyPatch(typeof(Game::play.day.border.Border), "outerBoothButton_onClick")]
+        [HarmonyPostfix]
+        private static void TrackNativeMegaphone(Game::play.day.border.Border __instance)
+        {
+            if (__instance?.booth?.day == null)
+                return;
+
+            // Native megaphone clicks do not pass through StartDayAction.
+            // Mark the day as started so native readiness can restore the
+            // appropriate next-traveller action after manual play and forces.
+            activeBorder = __instance;
+            completedDayId = __instance.booth.day.id;
         }
 
         public static void Reset()
@@ -89,13 +114,21 @@ namespace PapersPleaseIntegration.Patches
             Game::play.day.border.Border border)
         {
             if (ActionSuspension.IsSuspended || booth?.day == null ||
-                border?.outerBoothButton == null ||
-                GiveBackActionManager.IsAwaitingNextTraveler || registeredNextTraveller)
+                border?.outerBoothButton == null || registeredNextTraveller)
                 return;
 
             activeBorder = border;
             int dayId = booth.day.id;
-            if (completedDayId == dayId || registeredDayId == dayId)
+            if (GiveBackActionManager.IsAwaitingNextTraveler || completedDayId == dayId)
+            {
+                // Keep retrying from the normal day-start registration pass.
+                // Native/manual document returns do not set the give-back
+                // manager's waiting flag, but native readiness still tells us
+                // that Call next traveller should be available.
+                RegisterNextTraveller(booth);
+                return;
+            }
+            if (registeredDayId == dayId)
                 return;
 
             if (WebsocketConnection.Instance == null)
@@ -117,7 +150,8 @@ namespace PapersPleaseIntegration.Patches
         public static void RegisterNextTraveller(Game::play.day.booth.Booth booth)
         {
             if (ActionSuspension.IsSuspended || booth?.day == null ||
-                !GiveBackActionManager.IsAwaitingNextTraveler)
+                (!GiveBackActionManager.IsAwaitingNextTraveler &&
+                 completedDayId != booth.day.id))
                 return;
 
             var border = activeBorder;
