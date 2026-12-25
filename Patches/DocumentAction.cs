@@ -45,6 +45,8 @@ namespace PapersPleaseIntegration.Patches
         {
             if (string.IsNullOrWhiteSpace(id))
                 return "document";
+            if (string.Equals(id, "EntryTicket", StringComparison.OrdinalIgnoreCase))
+                return "Entry Ticket";
             return char.ToLowerInvariant(id[0]) + id.Substring(1);
         }
     }
@@ -444,7 +446,9 @@ namespace PapersPleaseIntegration.Patches
 
         private static bool IsReusableInspection(Game::play.day.booth.Paper paper)
         {
-            return string.Equals(paper?.def?.id, "Passport", StringComparison.OrdinalIgnoreCase);
+            // Every document exposed through an Inspect action can be
+            // inspected repeatedly, just like Passport and EntryTicket.
+            return paper != null;
         }
 
         public static void Start(Game::play.day.booth.Booth booth, Game::play.day.booth.Paper paper)
@@ -458,8 +462,8 @@ namespace PapersPleaseIntegration.Patches
 
             if (reusable)
             {
-                // Keep passport inspection registered so its data can be
-                // requested again after each inspection.
+                // Keep every document's inspection action registered so its
+                // data can be requested again after each inspection.
                 handledPapers.Remove(paper.Pointer);
             }
             else
@@ -620,6 +624,16 @@ namespace PapersPleaseIntegration.Patches
         internal static Game::app.vis.PointData FindInspectionTarget(
             Game::play.day.booth.Booth booth, Game::play.day.booth.Paper paper)
         {
+            // Captured from the native EntryTicket dragCurStagePos after the
+            // player positioned it. This is the same coordinate space used by
+            // DragWithNativeReact; all other documents keep the native target.
+            if (string.Equals(paper?.def?.id, "EntryTicket", StringComparison.OrdinalIgnoreCase))
+            {
+                var entryTicketTarget = new Game::app.vis.PointData(276, 165);
+                Plugin.Log.LogInfo($"Inspect EntryTicket: using manual target {entryTicketTarget.x},{entryTicketTarget.y}.");
+                return entryTicketTarget;
+            }
+
             try
             {
                 var carousel = booth.carousel;

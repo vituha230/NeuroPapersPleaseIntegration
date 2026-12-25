@@ -89,7 +89,7 @@ namespace PapersPleaseIntegration.Patches
                 try
                 {
                     var paper = ((Il2CppObjectBase)node.item).Cast<Game::play.day.booth.Paper>();
-                    if (paper.def?.fromTraveler == true || paper.def?.id == "Passport")
+                    if (string.Equals(paper.def?.id, "Passport", StringComparison.OrdinalIgnoreCase))
                         documents.Add(paper);
                 }
                 catch (Exception)
@@ -127,6 +127,9 @@ namespace PapersPleaseIntegration.Patches
         private static void RegisterAction(Game::play.day.booth.Booth booth,
             Game::play.day.booth.Paper paper, bool approved)
         {
+            if (!IsPassport(paper))
+                return;
+
             string key = Key(paper, approved);
             if (busyActions.Contains(key) ||
                 registeredActions.Exists(action => action.PaperPointer == paper.Pointer && action.Approved == approved))
@@ -141,7 +144,7 @@ namespace PapersPleaseIntegration.Patches
         public static void Start(Game::play.day.booth.Booth booth,
             Game::play.day.booth.Paper paper, bool approved)
         {
-            if (ActionSuspension.IsSuspended || paper?.deskItem == null ||
+            if (!IsPassport(paper) || ActionSuspension.IsSuspended || paper?.deskItem == null ||
                 GiveBackActionManager.IsAwaitingNextTraveler)
                 return;
 
@@ -401,6 +404,11 @@ namespace PapersPleaseIntegration.Patches
                 pointer.justDownWorldPos = oldJustDownWorld;
                 pointer.capturingEnt = oldCapturing;
             }
+        }
+
+        private static bool IsPassport(Game::play.day.booth.Paper paper)
+        {
+            return string.Equals(paper?.def?.id, "Passport", StringComparison.OrdinalIgnoreCase);
         }
 
         private static string Key(Game::play.day.booth.Paper paper, bool approved)

@@ -150,7 +150,12 @@ namespace PapersPleaseIntegration.Patches
             foreach (string path in paths)
             {
                 var value = env.facts.getValue(path);
-                string text = value?.localizedText;
+                // Use the native fact localization where available. The
+                // EntryTicket/UseDate value is only a date; its "VALID ON"
+                // label is part of the ticket image, so FriendlyField supplies it.
+                string text = env.facts.getValueLocalizedText(path, value?.text);
+                if (string.IsNullOrWhiteSpace(text))
+                    text = value?.localizedText;
                 if (string.IsNullOrWhiteSpace(text))
                     text = value?.text;
                 if (string.IsNullOrWhiteSpace(text))
@@ -186,6 +191,8 @@ namespace PapersPleaseIntegration.Patches
                     return "Date of birth";
                 case "ExpirationDate":
                     return "Expiration date";
+                case "UseDate":
+                    return "Valid on";
                 case "IdNumber":
                     return "ID number";
                 case "IssuingCity":
