@@ -41,6 +41,7 @@ public class Plugin : BasePlugin
         Harmony.CreateAndPatchAll(typeof(Patches.AutoStartPatch));
         Harmony.CreateAndPatchAll(typeof(Patches.DayStartSequencePatch));
         Harmony.CreateAndPatchAll(typeof(Patches.StartDayActionManager));
+        Harmony.CreateAndPatchAll(typeof(Patches.PokeManager));
         Harmony.CreateAndPatchAll(typeof(Patches.GameplayTracePatch));
         Harmony.CreateAndPatchAll(typeof(Patches.StampTracePatch));
         Harmony.CreateAndPatchAll(typeof(Patches.DocumentActionManager));

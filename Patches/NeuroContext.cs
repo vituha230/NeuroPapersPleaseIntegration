@@ -20,9 +20,9 @@ namespace PapersPleaseIntegration.Patches
             Send("Confirmation", confirm.messageTextField?.text, false);
         }
 
-        public static void Support(string text)
+        public static void Support(string text, bool silent = true)
         {
-            Send(null, text, false);
+            Send(null, text, false, silent);
         }
 
         public static string GetClockText(Game::play.day.booth.Booth booth)
@@ -53,6 +53,18 @@ namespace PapersPleaseIntegration.Patches
                 return null;
 
             return $"Time: {time ?? "unavailable"}\nDate: {dateText ?? "unavailable"}";
+        }
+
+        public static string GetWeightAndHeightText(Game::play.day.booth.Booth booth)
+        {
+            var traveler = booth?.engine?.env?.traveler ?? booth?.travelerEnt?.traveler;
+            if (traveler == null)
+                return null;
+
+            int weight = traveler.weight;
+            int height = traveler.get_heightInCm();
+            Plugin.Log.LogInfo($"Check weight and height: native traveller weight={weight}kg; height={height}cm");
+            return $"Weight: {weight}kg\nHeight: {height}cm";
         }
 
         private static string FormatClockHour(double hour)
@@ -146,6 +158,7 @@ namespace PapersPleaseIntegration.Patches
             }
 
             bool isPassport = string.Equals(paper.def.id, "Passport", StringComparison.OrdinalIgnoreCase);
+            bool isPezpert = string.Equals(paper.def.id, "Pezpert", StringComparison.OrdinalIgnoreCase);
             var parts = new List<string>();
             foreach (string path in paths)
             {
@@ -167,6 +180,9 @@ namespace PapersPleaseIntegration.Patches
                     text = "DOESNT MATCH";
                 parts.Add($"{FriendlyField(field)}: {text}");
             }
+
+            if (isPezpert)
+                parts.Add("Looks like entire passport was drawn by hand on a piece of paper");
 
             if (isPassport)
             {
@@ -622,7 +638,8 @@ namespace PapersPleaseIntegration.Patches
                 parts.Add(text);
         }
 
-        private static void Send(string category, string text, bool includeCategory = true)
+        private static void Send(string category, string text, bool includeCategory = true,
+            bool silent = true)
         {
             if (string.IsNullOrWhiteSpace(text))
                 return;
@@ -638,7 +655,9 @@ namespace PapersPleaseIntegration.Patches
                 return;
             }
 
-            Context.Send(includeCategory ? $"{category}:\n{text}" : text);
+            Context.Send(includeCategory ? $"{category}:\n{text}" : text, silent);
+            if (!silent)
+                PokeManager.OnNonSilentMessage();
             Plugin.Log.LogInfo($"Neuro context queued; pending messages: {connection.messageQueue.Count}.");
         }
     }

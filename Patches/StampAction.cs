@@ -16,6 +16,7 @@ namespace PapersPleaseIntegration.Patches
     {
         private readonly Game::play.day.booth.Booth booth;
         private readonly Game::play.day.booth.Paper paper;
+        private readonly string actionName;
 
         public StampAction(Game::play.day.booth.Booth booth,
             Game::play.day.booth.Paper paper, bool approved)
@@ -23,14 +24,15 @@ namespace PapersPleaseIntegration.Patches
             this.booth = booth;
             this.paper = paper;
             Approved = approved;
+            actionName = BuildActionName(booth, paper, approved);
         }
 
         public bool Approved { get; }
         internal IntPtr PaperPointer => paper.Pointer;
-        public override string Name => (Approved ? "Approve " : "Deny ") + FriendlyDocumentName(paper.def?.id);
+        public override string Name => actionName;
         protected override string Description => Approved
-            ? "Stamp the passport as approved"
-            : "Stamp the passport as denied";
+            ? "Stamp the visa document as approved"
+            : "Stamp the visa document as denied";
         protected override JsonSchema Schema => null;
 
         protected override ExecutionResult Validate(ActionJData actionData)
@@ -43,11 +45,41 @@ namespace PapersPleaseIntegration.Patches
             StampActionManager.Start(booth, paper, Approved);
         }
 
+        private static string BuildActionName(Game::play.day.booth.Booth booth,
+            Game::play.day.booth.Paper paper, bool approved)
+        {
+            string friendlyName = FriendlyDocumentName(paper.def?.id);
+            if (StampActionManager.IsPezpert(paper) && HasOtherVisaDocument(booth, paper))
+                friendlyName = "visa (" + (paper.idWithIndex ?? paper.def?.id ?? "Pezpert") + ")";
+            return (approved ? "Approve " : "Deny ") + friendlyName;
+        }
+
+        private static bool HasOtherVisaDocument(Game::play.day.booth.Booth booth,
+            Game::play.day.booth.Paper paper)
+        {
+            var node = booth?.papers?.h;
+            for (int i = 0; node != null && i < 40; i++)
+            {
+                try
+                {
+                    var other = ((Il2CppObjectBase)node.item).Cast<Game::play.day.booth.Paper>();
+                    if (other != null && other.Pointer != paper.Pointer && StampActionManager.IsVisaDocument(other))
+                        return true;
+                }
+                catch (Exception)
+                {
+                }
+                node = node.next;
+            }
+            return false;
+        }
+
         private static string FriendlyDocumentName(string id)
         {
             if (string.IsNullOrWhiteSpace(id))
                 return "document";
-            if (string.Equals(id, "Passport", StringComparison.OrdinalIgnoreCase))
+            if (string.Equals(id, "Passport", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(id, "Pezpert", StringComparison.OrdinalIgnoreCase))
                 return "visa";
             return char.ToLowerInvariant(id[0]) + id.Substring(1);
         }
@@ -59,6 +91,7 @@ namespace PapersPleaseIntegration.Patches
         private static readonly HashSet<string> busyActions = new();
         private static IntPtr activeTravelerPointer;
         private static int activeDayId = -1;
+        private static string registeredVisaSignature;
 
         [HarmonyPatch(typeof(Game::play.day.booth.Booth), "update")]
         [HarmonyPostfix]
@@ -89,7 +122,7 @@ namespace PapersPleaseIntegration.Patches
                 try
                 {
                     var paper = ((Il2CppObjectBase)node.item).Cast<Game::play.day.booth.Paper>();
-                    if (string.Equals(paper.def?.id, "Passport", StringComparison.OrdinalIgnoreCase))
+                    if (IsVisaDocument(paper))
                         documents.Add(paper);
                 }
                 catch (Exception)
@@ -100,7 +133,8 @@ namespace PapersPleaseIntegration.Patches
 
             if (documents.Count == 0)
             {
-                if (registeredActions.Count > 0 || activeTravelerPointer != IntPtr.Zero)
+                if (registeredActions.Count > 0 || activeTravelerPointer != IntPtr.Zero ||
+                    registeredVisaSignature != null)
                     Reset();
                 return;
             }
@@ -112,6 +146,13 @@ namespace PapersPleaseIntegration.Patches
                 busyActions.Clear();
                 activeDayId = booth.day.id;
                 activeTravelerPointer = travelerPointer;
+            }
+
+            string visaSignature = VisaSignature(documents);
+            if (registeredVisaSignature != visaSignature)
+            {
+                UnregisterAll();
+                registeredVisaSignature = visaSignature;
             }
 
             if (WebsocketConnection.Instance == null)
@@ -127,7 +168,7 @@ namespace PapersPleaseIntegration.Patches
         private static void RegisterAction(Game::play.day.booth.Booth booth,
             Game::play.day.booth.Paper paper, bool approved)
         {
-            if (!IsPassport(paper))
+            if (!IsVisaDocument(paper))
                 return;
 
             string key = Key(paper, approved);
@@ -144,7 +185,7 @@ namespace PapersPleaseIntegration.Patches
         public static void Start(Game::play.day.booth.Booth booth,
             Game::play.day.booth.Paper paper, bool approved)
         {
-            if (!IsPassport(paper) || ActionSuspension.IsSuspended || paper?.deskItem == null ||
+            if (!IsVisaDocument(paper) || ActionSuspension.IsSuspended || paper?.deskItem == null ||
                 GiveBackActionManager.IsAwaitingNextTraveler)
                 return;
 
@@ -411,6 +452,25 @@ namespace PapersPleaseIntegration.Patches
             return string.Equals(paper?.def?.id, "Passport", StringComparison.OrdinalIgnoreCase);
         }
 
+        internal static bool IsPezpert(Game::play.day.booth.Paper paper)
+        {
+            return string.Equals(paper?.def?.id, "Pezpert", StringComparison.OrdinalIgnoreCase);
+        }
+
+        internal static bool IsVisaDocument(Game::play.day.booth.Paper paper)
+        {
+            return IsPassport(paper) || IsPezpert(paper);
+        }
+
+        private static string VisaSignature(List<Game::play.day.booth.Paper> documents)
+        {
+            var pointers = new List<string>();
+            foreach (var paper in documents)
+                pointers.Add(paper.Pointer.ToString());
+            pointers.Sort(StringComparer.Ordinal);
+            return string.Join(",", pointers);
+        }
+
         private static string Key(Game::play.day.booth.Paper paper, bool approved)
         {
             return $"{paper.Pointer}:{(approved ? "approve" : "deny")}";
@@ -451,6 +511,7 @@ namespace PapersPleaseIntegration.Patches
             busyActions.Clear();
             activeTravelerPointer = IntPtr.Zero;
             activeDayId = -1;
+            registeredVisaSignature = null;
         }
     }
 }

@@ -248,28 +248,54 @@ namespace PapersPleaseIntegration.Patches
         private static bool CanGiveBack(Game::play.day.booth.Booth booth,
             List<Game::play.day.booth.Paper> documents)
         {
-            var passport = documents.Find(paper =>
-                string.Equals(paper.def?.id, "Passport", StringComparison.OrdinalIgnoreCase));
-            if (passport == null)
-                return false;
+            return FindDecidedVisaDocument(booth, documents) != null;
+        }
 
-            try
+        private static Game::play.day.booth.Paper FindDecidedVisaDocument(
+            Game::play.day.booth.Booth booth, List<Game::play.day.booth.Paper> documents)
+        {
+            foreach (var paper in documents)
             {
-                var approval = booth.engine?.getPaperApproval(passport.idWithIndex);
-                return approval != null && approval.isApprovedOrDenied();
+                if (!StampActionManager.IsVisaDocument(paper))
+                    continue;
+                try
+                {
+                    var approval = booth.engine?.getPaperApproval(paper.idWithIndex);
+                    if (approval != null && approval.isApprovedOrDenied())
+                        return paper;
+                }
+                catch (Exception ex)
+                {
+                    Plugin.Log.LogWarning($"Give back eligibility check failed: {ex.Message}");
+                }
             }
-            catch (Exception ex)
+            return null;
+        }
+
+        private static Game::play.day.booth.Paper FindUndecidedVisaDocument(
+            Game::play.day.booth.Booth booth, List<Game::play.day.booth.Paper> documents)
+        {
+            foreach (var paper in documents)
             {
-                Plugin.Log.LogWarning($"Give back eligibility check failed: {ex.Message}");
-                return false;
+                if (!StampActionManager.IsVisaDocument(paper))
+                    continue;
+                try
+                {
+                    var approval = booth.engine?.getPaperApproval(paper.idWithIndex);
+                    if (approval == null || !approval.isApprovedOrDenied())
+                        return paper;
+                }
+                catch (Exception)
+                {
+                }
             }
+            return null;
         }
 
         private static bool IsPassportApproved(Game::play.day.booth.Booth booth,
             List<Game::play.day.booth.Paper> documents)
         {
-            var passport = documents.Find(paper =>
-                string.Equals(paper.def?.id, "Passport", StringComparison.OrdinalIgnoreCase));
+            var passport = FindDecidedVisaDocument(booth, documents);
             if (passport == null)
                 return false;
 
@@ -279,7 +305,7 @@ namespace PapersPleaseIntegration.Patches
             }
             catch (Exception ex)
             {
-                Plugin.Log.LogWarning($"Could not read passport approval for walk context: {ex.Message}");
+                Plugin.Log.LogWarning($"Could not read visa approval for walk context: {ex.Message}");
                 return false;
             }
         }
@@ -321,20 +347,7 @@ namespace PapersPleaseIntegration.Patches
                 currentTravelerPointer == awaitingTravelerPointer)
                 return false;
 
-            var passport = documents.Find(paper =>
-                string.Equals(paper.def?.id, "Passport", StringComparison.OrdinalIgnoreCase));
-            if (passport == null)
-                return false;
-
-            try
-            {
-                var approval = booth.engine?.getPaperApproval(passport.idWithIndex);
-                return approval == null || !approval.isApprovedOrDenied();
-            }
-            catch (Exception)
-            {
-                return false;
-            }
+            return FindUndecidedVisaDocument(booth, documents) != null;
         }
 
         private static void TryRegisterNextTraveller(Game::play.day.booth.Booth booth)
@@ -557,7 +570,7 @@ namespace PapersPleaseIntegration.Patches
                 try
                 {
                     var paper = ((Il2CppObjectBase)node.item).Cast<Game::play.day.booth.Paper>();
-                    if (paper.def?.fromTraveler == true || paper.def?.id == "Passport")
+                    if (paper.def?.fromTraveler == true || StampActionManager.IsVisaDocument(paper))
                         documents.Add(paper);
                 }
                 catch (Exception)

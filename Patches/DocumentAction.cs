@@ -62,6 +62,7 @@ namespace PapersPleaseIntegration.Patches
         private static int activeDayId = -1;
         private static IntPtr arrivalTravelerPointer;
         private static int arrivalDayId = -1;
+        private static int travellerReadyDayId = -1;
         private static bool arrivalContextPending;
         private static double arrivalContextStartedAt;
         private static double arrivalContextReadySince = -1;
@@ -100,6 +101,9 @@ namespace PapersPleaseIntegration.Patches
                     continue;
 
                 nativeAddedPaperIds.Add(id);
+                if (id.StartsWith("HintMissing", StringComparison.OrdinalIgnoreCase) &&
+                    StartDayActionManager.IsDayStarted(__instance.day.id))
+                    travellerReadyDayId = __instance.day.id;
                 Plugin.Log.LogInfo(
                     $"Native paper addition marked for counter context: id={id}; day={__instance.day.id}.");
             }
@@ -170,6 +174,7 @@ namespace PapersPleaseIntegration.Patches
                     bool isCitation = CitationContextPatch.IsCitationItem(paper.deskItem);
                     if (!isHint && !isCitation &&
                         (paper.def?.fromTraveler == true || paper.def?.id == "Passport" ||
+                         string.Equals(paper.def?.id, "Pezpert", StringComparison.OrdinalIgnoreCase) ||
                          (includeAdditional && IsPotentialAdditionalTravellerPaper(paper))))
                         documents.Add(paper);
                 }
@@ -222,6 +227,8 @@ namespace PapersPleaseIntegration.Patches
 
                 arrivalDayId = booth.day.id;
                 arrivalTravelerPointer = travelerPointer;
+                travellerReadyDayId = -1;
+                StartDayActionManager.ClearNextTravellerCalled();
                 arrivalContextPending = true;
                 arrivalContextStartedAt = Time.realtimeSinceStartup;
                 arrivalContextReadySince = -1;
@@ -235,7 +242,18 @@ namespace PapersPleaseIntegration.Patches
             }
 
             if (documents.Count == 0)
+            {
+                // A traveller with no initial papers has no document-arrival
+                // message. Native traveller data still identifies the arrival,
+                // so remember readiness for the poke window instead of waiting
+                // forever for a document message that will never arrive.
+                var initialPapers = booth.engine?.env?.traveler?.initialPaperIds;
+                if (booth.travelerEnt != null && initialPapers != null &&
+                    StartDayActionManager.IsDayStarted(booth.day.id) &&
+                    GetInitialPaperIds(booth).Count == 0)
+                    travellerReadyDayId = booth.day.id;
                 return;
+            }
             if (!arrivalContextPending)
             {
                 TrackAdditionalItems(documents);
@@ -317,7 +335,8 @@ namespace PapersPleaseIntegration.Patches
             if (string.IsNullOrWhiteSpace(list))
                 return;
 
-            NeuroContext.Support($"Traveller put {list} on the counter");
+            NeuroContext.Support($"Traveller put {list} on the counter", false);
+            travellerReadyDayId = booth.day.id;
             foreach (var paper in arrivalDocuments)
             {
                 announcedArrivalPapers.Add(paper.Pointer);
@@ -327,6 +346,11 @@ namespace PapersPleaseIntegration.Patches
             Plugin.Log.LogInfo(
                 $"Traveller arrival context sent: {list}; initialPapers={initialPaperIds.Count} ({string.Join(", ", initialPaperIds)}); " +
                 $"nativeArrival={hasNativeArrival}; timeoutFallback={timeoutFallback}.");
+        }
+
+        internal static bool IsTravellerReady(int dayId)
+        {
+            return travellerReadyDayId == dayId;
         }
 
         private static void TrackAdditionalItems(
@@ -382,7 +406,7 @@ namespace PapersPleaseIntegration.Patches
             if (string.IsNullOrWhiteSpace(list))
                 return;
 
-            NeuroContext.Support($"Traveller put {list} on the counter");
+            NeuroContext.Support($"Traveller put {list} on the counter", false);
             foreach (var paper in newPapers)
             {
                 announcedArrivalPapers.Add(paper.Pointer);
@@ -394,7 +418,8 @@ namespace PapersPleaseIntegration.Patches
 
         private static bool IsTravellerOriginPaper(Game::play.day.booth.Paper paper)
         {
-            return paper.def?.fromTraveler == true || paper.def?.id == "Passport";
+            return paper.def?.fromTraveler == true || paper.def?.id == "Passport" ||
+                string.Equals(paper.def?.id, "Pezpert", StringComparison.OrdinalIgnoreCase);
         }
 
         private static string ItemId(Game::play.day.booth.Paper paper)
@@ -751,6 +776,14 @@ namespace PapersPleaseIntegration.Patches
                 var entryPermitTarget = new Game::app.vis.PointData(256, 204);
                 Plugin.Log.LogInfo($"Inspect EntryPermit: using observed target {entryPermitTarget.x},{entryPermitTarget.y}.");
                 return entryPermitTarget;
+            }
+            if (string.Equals(paper?.def?.id, "IdCard", StringComparison.OrdinalIgnoreCase))
+            {
+                // Final dragCurStagePos from the player's manual ID card
+                // inspection placement.
+                var idCardTarget = new Game::app.vis.PointData(250, 195);
+                Plugin.Log.LogInfo($"Inspect IdCard: using observed target {idCardTarget.x},{idCardTarget.y}.");
+                return idCardTarget;
             }
 
             try

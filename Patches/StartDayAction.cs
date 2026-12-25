@@ -65,6 +65,7 @@ namespace PapersPleaseIntegration.Patches
         private static int completedDayId = -1;
         private static bool registeredNextTraveller;
         private static Game::play.day.border.Border activeBorder;
+        private static int nextTravellerCalledDayId = -1;
 
         [HarmonyPatch(typeof(Game::play.day.border.Border), "update")]
         [HarmonyPostfix]
@@ -97,6 +98,29 @@ namespace PapersPleaseIntegration.Patches
             // appropriate next-traveller action after manual play and forces.
             activeBorder = __instance;
             completedDayId = __instance.booth.day.id;
+            if (GiveBackActionManager.IsAwaitingNextTraveler || registeredNextTraveller)
+                nextTravellerCalledDayId = __instance.booth.day.id;
+        }
+
+        internal static bool IsDayStarted(int dayId)
+        {
+            return completedDayId == dayId;
+        }
+
+        internal static bool IsInitialStartDayActionAvailable(int dayId)
+        {
+            return registeredAction != null && !registeredNextTraveller &&
+                registeredDayId == dayId && completedDayId != dayId;
+        }
+
+        internal static bool IsNextTravellerCalled(int dayId)
+        {
+            return nextTravellerCalledDayId == dayId;
+        }
+
+        internal static void ClearNextTravellerCalled()
+        {
+            nextTravellerCalledDayId = -1;
         }
 
         public static void Reset()
@@ -203,6 +227,7 @@ namespace PapersPleaseIntegration.Patches
         public static void CompleteNextTraveller(int dayId)
         {
             completedDayId = dayId;
+            nextTravellerCalledDayId = dayId;
             Unregister();
             Plugin.Log.LogInfo("Call next traveller action completed and unregistered.");
         }

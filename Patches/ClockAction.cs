@@ -1,6 +1,7 @@
 extern alias Game;
 
 using System;
+using System.Collections.Generic;
 using HarmonyLib;
 using NeuroSdk.Actions;
 using NeuroSdk.Json;
@@ -37,9 +38,38 @@ namespace PapersPleaseIntegration.Patches
         }
     }
 
+    internal sealed class WeightAction : NeuroAction
+    {
+        private readonly Game::play.day.booth.Booth booth;
+
+        public WeightAction(Game::play.day.booth.Booth booth)
+        {
+            this.booth = booth;
+        }
+
+        public override string Name => "Check weight and height";
+
+        protected override string Description => "Get the current traveller's weight and height";
+
+        protected override JsonSchema Schema => null;
+
+        protected override ExecutionResult Validate(ActionJData actionData)
+        {
+            string result = NeuroContext.GetWeightAndHeightText(booth);
+            return result == null
+                ? ExecutionResult.Failure("Current traveller weight is unavailable.")
+                : ExecutionResult.Success(result);
+        }
+
+        protected override void Execute()
+        {
+            // NeuroSDK sends the validation result as the action result.
+        }
+    }
+
     internal static class ClockActionManager
     {
-        private static ClockAction registeredAction;
+        private static readonly List<NeuroAction> registeredActions = new();
         private static Game::play.day.booth.Booth activeBooth;
         private static int registeredDayId = -1;
         private static IntPtr registeredBoothPointer = IntPtr.Zero;
@@ -90,7 +120,7 @@ namespace PapersPleaseIntegration.Patches
                 booth.get_boothEnv() == null || booth.consoleEnt == null)
                 return;
 
-            if (registeredAction != null && registeredDayId == booth.day.id &&
+            if (registeredActions.Count > 0 && registeredDayId == booth.day.id &&
                 registeredBoothPointer == booth.Pointer)
                 return;
 
@@ -98,11 +128,15 @@ namespace PapersPleaseIntegration.Patches
             if (WebsocketConnection.Instance == null)
                 return;
 
-            registeredAction = new ClockAction(booth);
-            NeuroActionHandler.RegisterActions(registeredAction);
+            var clockAction = new ClockAction(booth);
+            var weightAction = new WeightAction(booth);
+            registeredActions.Add(clockAction);
+            registeredActions.Add(weightAction);
+            NeuroActionHandler.RegisterActions(registeredActions.ToArray());
             registeredDayId = booth.day.id;
             registeredBoothPointer = booth.Pointer;
-            Plugin.Log.LogInfo($"Registered player action '{registeredAction.Name}': current game time and date");
+            Plugin.Log.LogInfo($"Registered player action '{clockAction.Name}': current game time and date");
+            Plugin.Log.LogInfo($"Registered player action '{weightAction.Name}': current traveller weight and height");
         }
 
         public static void Suspend()
@@ -126,10 +160,10 @@ namespace PapersPleaseIntegration.Patches
 
         private static void Unregister()
         {
-            if (registeredAction != null && WebsocketConnection.Instance != null)
-                NeuroActionHandler.UnregisterActions(registeredAction);
+            if (registeredActions.Count > 0 && WebsocketConnection.Instance != null)
+                NeuroActionHandler.UnregisterActions(registeredActions.ToArray());
 
-            registeredAction = null;
+            registeredActions.Clear();
             registeredDayId = -1;
             registeredBoothPointer = IntPtr.Zero;
         }
