@@ -49,7 +49,8 @@ namespace PapersPleaseIntegration.Patches
             Game::play.day.booth.Paper paper, bool approved)
         {
             string friendlyName = FriendlyDocumentName(paper.def?.id);
-            if (StampActionManager.IsPezpert(paper) && HasOtherVisaDocument(booth, paper))
+            if ((StampActionManager.IsPezpert(paper) || StampActionManager.IsVisaSlip(paper)) &&
+                HasOtherVisaDocument(booth, paper))
                 friendlyName = "visa (" + (paper.idWithIndex ?? paper.def?.id ?? "Pezpert") + ")";
             return (approved ? "Approve " : "Deny ") + friendlyName;
         }
@@ -79,7 +80,8 @@ namespace PapersPleaseIntegration.Patches
             if (string.IsNullOrWhiteSpace(id))
                 return "document";
             if (string.Equals(id, "Passport", StringComparison.OrdinalIgnoreCase) ||
-                string.Equals(id, "Pezpert", StringComparison.OrdinalIgnoreCase))
+                string.Equals(id, "Pezpert", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(id, "VisaSlip", StringComparison.OrdinalIgnoreCase))
                 return "visa";
             return char.ToLowerInvariant(id[0]) + id.Substring(1);
         }
@@ -89,6 +91,15 @@ namespace PapersPleaseIntegration.Patches
     {
         private static readonly List<StampAction> registeredActions = new();
         private static readonly HashSet<string> busyActions = new();
+        private sealed class StampProcess
+        {
+            internal int Generation;
+            internal string Key;
+            internal bool Running = true;
+        }
+
+        private static StampProcess activeStampProcess;
+        private static int stampGeneration;
         private static IntPtr activeTravelerPointer;
         private static int activeDayId = -1;
         private static string registeredVisaSignature;
@@ -143,7 +154,7 @@ namespace PapersPleaseIntegration.Patches
             if (activeDayId != booth.day.id || activeTravelerPointer != travelerPointer)
             {
                 UnregisterAll();
-                busyActions.Clear();
+                CancelPendingStamp();
                 activeDayId = booth.day.id;
                 activeTravelerPointer = travelerPointer;
             }
@@ -152,6 +163,7 @@ namespace PapersPleaseIntegration.Patches
             if (registeredVisaSignature != visaSignature)
             {
                 UnregisterAll();
+                CancelPendingStamp();
                 registeredVisaSignature = visaSignature;
             }
 
@@ -190,45 +202,92 @@ namespace PapersPleaseIntegration.Patches
                 return;
 
             string key = Key(paper, approved);
-            if (busyActions.Contains(key))
-                return;
+            StampProcess previous = activeStampProcess;
+            if (previous != null)
+                Plugin.Log.LogInfo($"Superseding pending stamp action {previous.Key} with {key}.");
 
+            var process = new StampProcess
+            {
+                Generation = ++stampGeneration,
+                Key = key
+            };
+            activeStampProcess = process;
+            busyActions.Clear();
             busyActions.Add(key);
             if (MainThreadUtil.Instance == null)
                 MainThreadUtil.Setup();
-            MainThreadUtil.Instance.StartCoroutine(RunStampAction(booth, paper, approved, key));
+            MainThreadUtil.Instance.StartCoroutine(
+                RunStampAction(booth, paper, approved, process, previous));
         }
 
         private static IEnumerator RunStampAction(Game::play.day.booth.Booth booth,
-            Game::play.day.booth.Paper paper, bool approved, string key)
+            Game::play.day.booth.Paper paper, bool approved, StampProcess process,
+            StampProcess previous)
         {
-            var routine = StampAndSend(booth, paper, approved, key);
-            while (true)
+            try
             {
-                object current;
-                bool moved;
-                try
+                // Let the superseded process leave its native drag and restore
+                // its input state before the new process touches the desk.
+                while (previous != null && previous.Running)
+                    yield return null;
+
+                if (!IsCurrent(process))
+                    yield break;
+
+                var routine = StampAndSend(booth, paper, approved, process);
+                while (true)
                 {
-                    moved = routine.MoveNext();
-                    current = moved ? routine.Current : null;
+                    object current;
+                    bool moved;
+                    try
+                    {
+                        moved = routine.MoveNext();
+                        current = moved ? routine.Current : null;
+                    }
+                    catch (Exception ex)
+                    {
+                        Plugin.Log.LogWarning($"Stamp action failed for {paper.def?.id}: {ex}");
+                        break;
+                    }
+                    if (!moved)
+                        break;
+                    yield return current;
                 }
-                catch (Exception ex)
+            }
+            finally
+            {
+                process.Running = false;
+                if (activeStampProcess == process)
                 {
-                    Plugin.Log.LogWarning($"Stamp action failed for {paper.def?.id}: {ex}");
-                    break;
+                    busyActions.Remove(process.Key);
+                    activeStampProcess = null;
                 }
-                if (!moved)
-                    break;
-                yield return current;
             }
         }
 
+        private static bool IsCurrent(StampProcess process)
+        {
+            return process != null && process.Running &&
+                activeStampProcess == process && process.Generation == stampGeneration;
+        }
+
+        private static void CancelPendingStamp()
+        {
+            // Keep the old process object as the predecessor so a subsequent
+            // action waits for its native-drag cleanup before continuing.
+            stampGeneration++;
+            busyActions.Clear();
+        }
+
         private static IEnumerator StampAndSend(Game::play.day.booth.Booth booth,
-            Game::play.day.booth.Paper paper, bool approved, string key)
+            Game::play.day.booth.Paper paper, bool approved, StampProcess process)
         {
             bool success = false;
             try
             {
+                if (!IsCurrent(process))
+                    yield break;
+
                 var bar = ((Il2CppObjectBase)booth.stampBar).Cast<Game::play.day.booth.StampBar>();
                 if (bar == null)
                 {
@@ -245,6 +304,8 @@ namespace PapersPleaseIntegration.Patches
                 bool open = false;
                 for (int i = 0; i < 60; i++)
                 {
+                    if (!IsCurrent(process))
+                        yield break;
                     if (bar.get_open() && !bar.autoIsAnimating())
                     {
                         open = true;
@@ -252,6 +313,8 @@ namespace PapersPleaseIntegration.Patches
                     }
                     yield return new WaitForSecondsRealtime(0.05f);
                 }
+                if (!IsCurrent(process))
+                    yield break;
                 if (!open)
                 {
                     Plugin.Log.LogWarning($"{paper.def?.id}: stamp bar did not finish opening.");
@@ -281,20 +344,26 @@ namespace PapersPleaseIntegration.Patches
                     if (workTarget != null && workStart != null)
                     {
                         Plugin.Log.LogInfo($"{paper.def?.id}: preparing uninspected passport at {Point(initialWorld)}; desk work target={Point(workTarget)}.");
-                        var prepareRoutine = DocumentActionManager.DragWithNativeReact(item, workStart, workTarget);
+                        var prepareRoutine = RunStampDrag(process, item, workStart, workTarget);
                         while (prepareRoutine.MoveNext())
                             yield return prepareRoutine.Current;
+                        if (!IsCurrent(process))
+                            yield break;
                         if (!DocumentActionManager.nativeDragSucceeded)
                         {
                             Plugin.Log.LogWarning($"{paper.def?.id}: could not move the passport to the desk work area.");
                             yield break;
                         }
                         yield return new WaitForSecondsRealtime(0.2f);
+                        if (!IsCurrent(process))
+                            yield break;
                     }
                 }
 
                 for (int attempt = 0; attempt < 3; attempt++)
                 {
+                    if (!IsCurrent(process))
+                        yield break;
                     var itemRect = item.worldRect();
                     var stampRect = stamp.worldRect();
                     if (itemRect == null || stampRect == null)
@@ -351,20 +420,28 @@ namespace PapersPleaseIntegration.Patches
                     var target = new Game::app.vis.PointData(
                         desiredX + dragOffsetX, desiredY + dragOffsetY);
                     Plugin.Log.LogInfo($"{paper.def?.id}: dragging with quarter-height offset {dragOffsetX},{dragOffsetY} to pointer target {Point(target)}.");
-                    var dragRoutine = DocumentActionManager.DragWithNativeReact(item, start, target);
+                    var dragRoutine = RunStampDrag(process, item, start, target);
                     while (dragRoutine.MoveNext())
                         yield return dragRoutine.Current;
+                    if (!IsCurrent(process))
+                        yield break;
                     if (!DocumentActionManager.nativeDragSucceeded)
                     {
                         Plugin.Log.LogWarning($"{paper.def?.id}: could not drag the passport into stamping position.");
                         yield break;
                     }
                     yield return new WaitForSecondsRealtime(0.1f);
+                    if (!IsCurrent(process))
+                        yield break;
                 }
 
+                if (!IsCurrent(process))
+                    yield break;
                 Plugin.Log.LogInfo($"{paper.def?.id}: stamping {paper.idWithIndex} with {(approved ? "Approve" : "Deny")}; passportWorld={Point(item.worldPos())}; passportRect={Rect(item.worldRect())}; stampRect={Rect(stamp.worldRect())}; click={Point(stamp.autoClickWorldPos())}.");
                 ClickStamp(stamp);
                 yield return new WaitForSecondsRealtime(0.75f);
+                if (!IsCurrent(process))
+                    yield break;
 
                 var approval = booth.engine?.getPaperApproval(paper.idWithIndex);
                 bool applied = approved ? approval?.isApproved() == true : approval?.isDenied() == true;
@@ -381,9 +458,40 @@ namespace PapersPleaseIntegration.Patches
             }
             finally
             {
-                busyActions.Remove(key);
-                if (!success)
+                if (!success && activeStampProcess == process)
                     Plugin.Log.LogInfo($"Stamp action finished without a recorded approval for {paper.def?.id}.");
+            }
+        }
+
+        private static IEnumerator RunStampDrag(StampProcess process,
+            Game::play.day.booth.DeskItem item, Game::app.vis.PointData start,
+            Game::app.vis.PointData target)
+        {
+            var dragRoutine = DocumentActionManager.DragWithNativeReact(item, start, target);
+            try
+            {
+                while (IsCurrent(process))
+                {
+                    bool moved;
+                    try
+                    {
+                        moved = dragRoutine.MoveNext();
+                    }
+                    catch
+                    {
+                        DocumentActionManager.nativeDragSucceeded = false;
+                        throw;
+                    }
+                    if (!moved)
+                        yield break;
+                    yield return dragRoutine.Current;
+                }
+            }
+            finally
+            {
+                // Disposing the nested iterator runs DragWithNativeReact's
+                // cleanup, including ending an interrupted native drag.
+                (dragRoutine as IDisposable)?.Dispose();
             }
         }
 
@@ -457,9 +565,14 @@ namespace PapersPleaseIntegration.Patches
             return string.Equals(paper?.def?.id, "Pezpert", StringComparison.OrdinalIgnoreCase);
         }
 
+        internal static bool IsVisaSlip(Game::play.day.booth.Paper paper)
+        {
+            return string.Equals(paper?.def?.id, "VisaSlip", StringComparison.OrdinalIgnoreCase);
+        }
+
         internal static bool IsVisaDocument(Game::play.day.booth.Paper paper)
         {
-            return IsPassport(paper) || IsPezpert(paper);
+            return IsPassport(paper) || IsPezpert(paper) || IsVisaSlip(paper);
         }
 
         private static string VisaSignature(List<Game::play.day.booth.Paper> documents)
@@ -503,12 +616,13 @@ namespace PapersPleaseIntegration.Patches
         public static void Suspend()
         {
             UnregisterAll();
+            CancelPendingStamp();
         }
 
         public static void Reset()
         {
             UnregisterAll();
-            busyActions.Clear();
+            CancelPendingStamp();
             activeTravelerPointer = IntPtr.Zero;
             activeDayId = -1;
             registeredVisaSignature = null;

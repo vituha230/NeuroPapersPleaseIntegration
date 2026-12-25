@@ -60,6 +60,13 @@ namespace PapersPleaseIntegration.Patches
         private static IntPtr registeredPaperPointer;
         private static int observedDayId = -1;
         private static bool busy;
+        private static int counterSlotDayId = -1;
+        private static IntPtr counterSlotPaperPointer;
+        private static Game::app.vis.PointData counterSlotPosition;
+        private static bool returnRequested;
+        private static int returnRequestDayId = -1;
+        private static IntPtr returnRequestTravelerPointer;
+        private static bool returnBusy;
 
         private static readonly List<SpeechEntry> speechEntries = new();
         private static int speechDayId = -1;
@@ -127,6 +134,8 @@ namespace PapersPleaseIntegration.Patches
                 return;
             }
 
+            RememberCounterSlot(booth, transcript);
+
             if (registeredAction != null && registeredDayId == booth.day.id &&
                 registeredPaperPointer == transcript.Pointer)
                 return;
@@ -140,6 +149,139 @@ namespace PapersPleaseIntegration.Patches
             registeredDayId = booth.day.id;
             registeredPaperPointer = transcript.Pointer;
             Plugin.Log.LogInfo($"Registered player action '{registeredAction.Name}'.");
+        }
+
+        private static void RememberCounterSlot(Game::play.day.booth.Booth booth,
+            Game::play.day.booth.Paper transcript)
+        {
+            if (booth?.day == null || transcript?.deskItem == null ||
+                (counterSlotDayId == booth.day.id &&
+                 counterSlotPaperPointer == transcript.Pointer))
+                return;
+
+            var start = transcript.deskItem.autoUnclippedCenter();
+            if (start == null)
+                return;
+
+            counterSlotDayId = booth.day.id;
+            counterSlotPaperPointer = transcript.Pointer;
+            counterSlotPosition = new Game::app.vis.PointData(start.x, start.y);
+            Plugin.Log.LogInfo(
+                $"Speech Log: remembered counter slot {counterSlotPosition.x},{counterSlotPosition.y}.");
+        }
+
+        internal static void RequestReturnToCounter(Game::play.day.booth.Booth booth)
+        {
+            if (booth?.day == null || ActionSuspension.IsSuspended)
+                return;
+
+            int dayId = booth.day.id;
+            IntPtr travelerPointer = GetTravelerPointer(booth);
+            if (returnRequestDayId != dayId)
+            {
+                returnRequestDayId = dayId;
+                returnRequestTravelerPointer = IntPtr.Zero;
+                returnRequested = false;
+            }
+            if (travelerPointer != IntPtr.Zero &&
+                returnRequestTravelerPointer != travelerPointer)
+            {
+                returnRequestTravelerPointer = travelerPointer;
+                returnRequested = false;
+            }
+            if (returnBusy || returnRequested)
+                return;
+
+            var transcript = FindPaper(booth, "Transcript");
+            if (transcript?.deskItem == null)
+                return;
+
+            returnRequested = true;
+            returnBusy = true;
+            if (MainThreadUtil.Instance == null)
+                MainThreadUtil.Setup();
+            MainThreadUtil.Instance.StartCoroutine(ReturnToCounterRoutine(booth));
+            Plugin.Log.LogInfo("Speech Log: requested return to the counter slot after give-back.");
+        }
+
+        private static IEnumerator ReturnToCounterRoutine(Game::play.day.booth.Booth booth)
+        {
+            try
+            {
+                RetractStamps(booth);
+
+                var transcript = FindPaper(booth, "Transcript");
+                var item = transcript?.deskItem;
+                if (item == null)
+                    yield break;
+
+                var target = counterSlotPosition;
+                if (target == null)
+                {
+                    if (item.get_hasDockPoint() == true)
+                    {
+                        item.returnToDock();
+                        Plugin.Log.LogInfo("Speech Log: returned to the native dock because no counter position was saved.");
+                    }
+                    else
+                    {
+                        Plugin.Log.LogWarning("Speech Log: no saved counter slot is available for return.");
+                    }
+                    yield break;
+                }
+
+                var start = item.autoUnclippedCenter();
+                if (start == null)
+                    yield break;
+                if (System.Math.Abs(start.x - target.x) < 0.5 &&
+                    System.Math.Abs(start.y - target.y) < 0.5)
+                {
+                    Plugin.Log.LogInfo("Speech Log: transcript is already at its counter slot.");
+                    yield break;
+                }
+
+                Plugin.Log.LogInfo($"Speech Log: returning Transcript from {start.x},{start.y} to counter slot {target.x},{target.y}.");
+                var dragRoutine = DocumentActionManager.DragWithNativeReact(item, start, target);
+                while (true)
+                {
+                    object current;
+                    bool moved;
+                    try
+                    {
+                        moved = dragRoutine.MoveNext();
+                        current = moved ? dragRoutine.Current : null;
+                    }
+                    catch (Exception ex)
+                    {
+                        Plugin.Log.LogWarning($"Speech Log: counter return drag failed: {ex.Message}");
+                        yield break;
+                    }
+                    if (!moved)
+                        break;
+                    yield return current;
+                }
+
+                if (!DocumentActionManager.nativeDragSucceeded)
+                    Plugin.Log.LogWarning("Speech Log: counter return drag did not complete.");
+                else
+                    Plugin.Log.LogInfo($"Speech Log: transcript returned to counter slot {target.x},{target.y}.");
+            }
+            finally
+            {
+                returnBusy = false;
+            }
+        }
+
+        private static void RetractStamps(Game::play.day.booth.Booth booth)
+        {
+            var stampBar = booth?.stampBar;
+            if (stampBar == null ||
+                (!stampBar.get_open() && !stampBar.autoIsAnimating()))
+                return;
+
+            stampBar.set_open(false);
+            Plugin.Log.LogInfo(
+                $"Speech Log: retracting stamps with the Transcript return; open={stampBar.get_open()}; animating={stampBar.autoIsAnimating()}.");
         }
 
         internal static bool CanInspect(Game::play.day.booth.Booth booth,

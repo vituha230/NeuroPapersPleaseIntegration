@@ -49,6 +49,11 @@ namespace PapersPleaseIntegration.Patches
                 return "Entry Ticket";
             if (string.Equals(id, "EntryPermit", StringComparison.OrdinalIgnoreCase))
                 return "Entry Permit";
+            if (string.Equals(id, "VisaSlip", StringComparison.OrdinalIgnoreCase))
+                return "Visa Slip";
+            if (string.Equals(id, "Fingerprints", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(id, "Fingerprint", StringComparison.OrdinalIgnoreCase))
+                return "fingerprints";
             return char.ToLowerInvariant(id[0]) + id.Substring(1);
         }
     }
@@ -169,12 +174,22 @@ namespace PapersPleaseIntegration.Patches
                 try
                 {
                     var paper = ((Il2CppObjectBase)node.item).Cast<Game::play.day.booth.Paper>();
-                    bool isHint = string.Equals(paper.def?.id, "HintMissing",
+                    string paperId = paper.def?.id;
+                    bool isHint = string.Equals(paperId, "HintMissing",
                         StringComparison.OrdinalIgnoreCase);
                     bool isCitation = CitationContextPatch.IsCitationItem(paper.deskItem);
-                    if (!isHint && !isCitation &&
+                    bool isFingerprintBlank = string.Equals(paperId, "FingerprintsBlank",
+                        StringComparison.OrdinalIgnoreCase);
+                    bool isIdentityRecord = string.Equals(paperId, "IdentityRecord",
+                        StringComparison.OrdinalIgnoreCase);
+                    bool isFingerprints = string.Equals(paperId, "Fingerprints",
+                        StringComparison.OrdinalIgnoreCase) ||
+                        string.Equals(paperId, "Fingerprint", StringComparison.OrdinalIgnoreCase);
+                    if (!isHint && !isCitation && !isFingerprintBlank && !isIdentityRecord &&
                         (paper.def?.fromTraveler == true || paper.def?.id == "Passport" ||
                          string.Equals(paper.def?.id, "Pezpert", StringComparison.OrdinalIgnoreCase) ||
+                         string.Equals(paper.def?.id, "VisaSlip", StringComparison.OrdinalIgnoreCase) ||
+                         isFingerprints ||
                          (includeAdditional && IsPotentialAdditionalTravellerPaper(paper))))
                         documents.Add(paper);
                 }
@@ -200,6 +215,8 @@ namespace PapersPleaseIntegration.Patches
                 case "Rules":
                 case "Bulletin":
                 case "Transcript":
+                case "FingerprintsBlank":
+                case "IdentityRecord":
                     return false;
                 default:
                     return true;
@@ -335,7 +352,7 @@ namespace PapersPleaseIntegration.Patches
             if (string.IsNullOrWhiteSpace(list))
                 return;
 
-            NeuroContext.Support($"Traveller put {list} on the counter", false);
+            SendArrivalContext(arrivalDocuments);
             travellerReadyDayId = booth.day.id;
             foreach (var paper in arrivalDocuments)
             {
@@ -406,7 +423,7 @@ namespace PapersPleaseIntegration.Patches
             if (string.IsNullOrWhiteSpace(list))
                 return;
 
-            NeuroContext.Support($"Traveller put {list} on the counter", false);
+            SendArrivalContext(newPapers);
             foreach (var paper in newPapers)
             {
                 announcedArrivalPapers.Add(paper.Pointer);
@@ -419,7 +436,10 @@ namespace PapersPleaseIntegration.Patches
         private static bool IsTravellerOriginPaper(Game::play.day.booth.Paper paper)
         {
             return paper.def?.fromTraveler == true || paper.def?.id == "Passport" ||
-                string.Equals(paper.def?.id, "Pezpert", StringComparison.OrdinalIgnoreCase);
+                string.Equals(paper.def?.id, "Pezpert", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(paper.def?.id, "VisaSlip", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(paper.def?.id, "Fingerprints", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(paper.def?.id, "Fingerprint", StringComparison.OrdinalIgnoreCase);
         }
 
         private static string ItemId(Game::play.day.booth.Paper paper)
@@ -556,6 +576,24 @@ namespace PapersPleaseIntegration.Patches
                 item.state == Game::data.DeskItemState.NORMAL;
         }
 
+        private static bool IsVisaSlip(Game::play.day.booth.Paper paper)
+        {
+            return string.Equals(paper?.def?.id, "VisaSlip", StringComparison.OrdinalIgnoreCase);
+        }
+
+        private static void SendArrivalContext(List<Game::play.day.booth.Paper> papers)
+        {
+            var otherPapers = papers.FindAll(paper => !IsVisaSlip(paper));
+            if (otherPapers.Count > 0)
+            {
+                string list = string.Join(", ", otherPapers.ConvertAll(ArrivalDocumentName));
+                NeuroContext.Support($"Traveller put {list} on the counter", false);
+            }
+
+            if (papers.Exists(IsVisaSlip))
+                NeuroContext.Support("You take out a Visa Slip", false);
+        }
+
         private static string ArrivalDocumentName(Game::play.day.booth.Paper paper)
         {
             string id = paper.def?.id;
@@ -571,6 +609,10 @@ namespace PapersPleaseIntegration.Patches
                 case "AsylumGrant": return "grant of asylum";
                 case "VaccineCert": return "vaccine certificate";
                 case "VisaSlip": return "visa slip";
+                case "FingerprintsBlank": return "fingerprints blank";
+                case "IdentityRecord": return "identity record";
+                case "Fingerprints":
+                case "Fingerprint": return "fingerprints";
                 case "BizCard":
                 case "BusinessCard": return "business card";
             }

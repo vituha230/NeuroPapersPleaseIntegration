@@ -16,7 +16,7 @@ public class Plugin : BasePlugin
     public static bool debug_mode = true;
 
     // Debug day selection on the load screen. Set to 0 to use the latest save.
-    public static int debug_start_day = 4;
+    public static int debug_start_day = 5;
 
     // Inspection mode: send context without automatic button input.
     // Set to false to restore the automatic game-start sequence.
@@ -55,6 +55,8 @@ public class Plugin : BasePlugin
         Harmony.CreateAndPatchAll(typeof(Patches.RulebookActionManager));
         Harmony.CreateAndPatchAll(typeof(Patches.RulebookForceManager));
         Harmony.CreateAndPatchAll(typeof(Patches.StampActionManager));
+        Harmony.CreateAndPatchAll(typeof(Patches.DetainActionManager));
+        Harmony.CreateAndPatchAll(typeof(Patches.FingerprintActionManager));
         Harmony.CreateAndPatchAll(typeof(Patches.GiveBackActionManager));
 
     }

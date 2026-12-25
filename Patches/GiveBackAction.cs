@@ -160,6 +160,11 @@ namespace PapersPleaseIntegration.Patches
             IntPtr travelerPointer = booth.travelerEnt?.Pointer ?? IntPtr.Zero;
             TrackNoDocumentTraveller(booth, documents);
 
+            bool allDocumentsGiven = documents.Count == 0 || documents.TrueForAll(paper =>
+                paper.deskItem == null || paper.deskItem.get_wasGiven());
+            if (allDocumentsGiven && trackedTravelerHasDocuments)
+                SpeechLogActionManager.RequestReturnToCounter(booth);
+
             if (awaitingNextTraveler)
             {
                 if (IsNewTraveler(booth, travelerPointer, documents))
@@ -420,61 +425,9 @@ namespace PapersPleaseIntegration.Patches
 
                 foreach (var paper in documents)
                 {
-                    var item = paper.deskItem;
-                    if (item == null)
-                        continue;
-
-                    var travelerWorldPos = traveler.worldPos();
-                    var body = traveler.getBodyPosInWorld(travelerWorldPos) ?? travelerWorldPos;
-                    var itemRect = item.worldRect();
-                    var start = item.autoUnclippedCenter();
-                    if (body == null || itemRect == null || start == null)
-                        continue;
-
-                    var travelerRect = traveler.worldRect();
-                    double travelerCenterX;
-                    double travelerCenterY;
-                    if (travelerRect != null && travelerRect.w > 0 && travelerRect.h > 0)
-                    {
-                        // worldRect is anchored at the traveler's top-left;
-                        // add half its dimensions before subtracting the
-                        // document's half dimensions for the drag target.
-                        travelerCenterX = travelerRect.x + travelerRect.w / 2;
-                        travelerCenterY = travelerRect.y + travelerRect.h / 2;
-                    }
-                    else
-                    {
-                        travelerCenterX = body.x + traveler.travelerWidth / 2;
-                        travelerCenterY = body.y + traveler.travelerHeight / 2;
-                    }
-                    // Visually tuned handoff placement: use the traveler center
-                    // directly on X. The previous top-left correction
-                    // (- itemRect.w / 2 + 20) was disabled because it placed the
-                    // document too far left. Adjust here if it regresses.
-                    var target = new Game::app.vis.PointData(
-                        travelerCenterX,// - itemRect.w / 2 + 20,
-                        travelerCenterY - itemRect.h / 2);
-                    Plugin.Log.LogInfo($"Give back: dragging {paper.idWithIndex} from {Point(start)} to traveler target {Point(target)}; travelerWorld={Point(travelerWorldPos)}; travelerBody={Point(body)}; travelerRect={Rect(travelerRect)}; travelerSize={traveler.travelerWidth},{traveler.travelerHeight}; documentRect={Rect(itemRect)}; giveable={booth.deskItem_testGiveable(item)}; canGive={item.get_canGive()}.");
-                    var dragRoutine = DocumentActionManager.DragWithNativeReact(item, start, target);
-                    while (dragRoutine.MoveNext())
-                        yield return dragRoutine.Current;
-                    if (!DocumentActionManager.nativeDragSucceeded)
-                    {
-                        Plugin.Log.LogWarning($"Give back: could not drag {paper.idWithIndex}.");
-                        continue;
-                    }
-                    yield return new WaitForSecondsRealtime(0.25f);
-                    var giveable = booth.deskItem_testGiveable(item);
-                    Plugin.Log.LogInfo($"Give back: after drag {paper.idWithIndex} wasGiven={item.get_wasGiven()}; giveable={giveable}; canGive={item.get_canGive()}; remainingDocuments={GetDocuments(booth).Count}.");
-                    if (!item.get_wasGiven() && giveable == Game::play.day.booth.Giveable.YES_NOW)
-                    {
-                        // The isolated drag does not update the normal give
-                        // icon. Use the same native callback as a real drop.
-                        booth.deskItem_onGiven(item);
-                        Plugin.Log.LogInfo($"Give back: invoked native deskItem_onGiven for {paper.idWithIndex}.");
-                    }
-                    yield return new WaitForSecondsRealtime(0.75f);
-                    Plugin.Log.LogInfo($"Give back: {paper.idWithIndex} wasGiven={item.get_wasGiven()}; finalWorld={Point(item.worldPos())}; finalRect={Rect(item.worldRect())}; remainingDocuments={GetDocuments(booth).Count}.");
+                    var documentRoutine = GiveBackDocument(booth, paper);
+                    while (documentRoutine.MoveNext())
+                        yield return documentRoutine.Current;
                 }
 
                 var remaining = GetDocuments(booth);
@@ -496,6 +449,7 @@ namespace PapersPleaseIntegration.Patches
                     // not at action start or after the traveller leaves.
                     NeuroContext.Support("Gave back all documents");
                     giveBackContextSent = true;
+                    SpeechLogActionManager.RequestReturnToCounter(booth);
                     Plugin.Log.LogInfo("Give back drag sequence completed; sent the give-back context.");
                     SendPendingWalkContext();
                     yield return new WaitForSecondsRealtime(0.75f);
@@ -511,6 +465,74 @@ namespace PapersPleaseIntegration.Patches
             {
                 busy = false;
             }
+        }
+
+        internal static IEnumerator GiveBackDocument(Game::play.day.booth.Booth booth,
+            Game::play.day.booth.Paper paper)
+        {
+            var traveler = booth.travelerEnt;
+            var item = paper.deskItem;
+            if (item == null || traveler == null)
+                yield break;
+
+            var travelerWorldPos = traveler.worldPos();
+            var body = traveler.getBodyPosInWorld(travelerWorldPos) ?? travelerWorldPos;
+            var itemRect = item.worldRect();
+            var start = item.autoUnclippedCenter();
+            if (body == null || itemRect == null || start == null)
+                yield break;
+
+            var travelerRect = traveler.worldRect();
+            double travelerCenterX;
+            double travelerCenterY;
+            if (travelerRect != null && travelerRect.w > 0 && travelerRect.h > 0)
+            {
+                // worldRect is anchored at the traveler's top-left;
+                // add half its dimensions before subtracting the
+                // document's half dimensions for the drag target.
+                travelerCenterX = travelerRect.x + travelerRect.w / 2;
+                travelerCenterY = travelerRect.y + travelerRect.h / 2;
+            }
+            else
+            {
+                travelerCenterX = body.x + traveler.travelerWidth / 2;
+                travelerCenterY = body.y + traveler.travelerHeight / 2;
+            }
+            // Visually tuned handoff placement: use the traveler center
+            // directly on X. The previous top-left correction
+            // (- itemRect.w / 2 + 20) was disabled because it placed the
+            // document too far left. Adjust here if it regresses.
+            var target = new Game::app.vis.PointData(
+                travelerCenterX,// - itemRect.w / 2 + 20,
+                travelerCenterY - itemRect.h / 2);
+            Plugin.Log.LogInfo($"Give back: dragging {paper.idWithIndex} from {Point(start)} to traveler target {Point(target)}; travelerWorld={Point(travelerWorldPos)}; travelerBody={Point(body)}; travelerRect={Rect(travelerRect)}; travelerSize={traveler.travelerWidth},{traveler.travelerHeight}; documentRect={Rect(itemRect)}; giveable={booth.deskItem_testGiveable(item)}; canGive={item.get_canGive()}.");
+            var dragRoutine = DocumentActionManager.DragWithNativeReact(item, start, target);
+            try
+            {
+                while (dragRoutine.MoveNext())
+                    yield return dragRoutine.Current;
+            }
+            finally
+            {
+                (dragRoutine as IDisposable)?.Dispose();
+            }
+            if (!DocumentActionManager.nativeDragSucceeded)
+            {
+                Plugin.Log.LogWarning($"Give back: could not drag {paper.idWithIndex}.");
+                yield break;
+            }
+            yield return new WaitForSecondsRealtime(0.25f);
+            var giveable = booth.deskItem_testGiveable(item);
+            Plugin.Log.LogInfo($"Give back: after drag {paper.idWithIndex} wasGiven={item.get_wasGiven()}; giveable={giveable}; canGive={item.get_canGive()}; remainingDocuments={GetDocuments(booth).Count}.");
+            if (!item.get_wasGiven() && giveable == Game::play.day.booth.Giveable.YES_NOW)
+            {
+                // The isolated drag does not update the normal give
+                // icon. Use the same native callback as a real drop.
+                booth.deskItem_onGiven(item);
+                Plugin.Log.LogInfo($"Give back: invoked native deskItem_onGiven for {paper.idWithIndex}.");
+            }
+            yield return new WaitForSecondsRealtime(0.75f);
+            Plugin.Log.LogInfo($"Give back: {paper.idWithIndex} wasGiven={item.get_wasGiven()}; finalWorld={Point(item.worldPos())}; finalRect={Rect(item.worldRect())}; remainingDocuments={GetDocuments(booth).Count}.");
         }
 
         private static void CompleteNoDocumentTraveler(Game::play.day.booth.Booth booth,
@@ -570,7 +592,12 @@ namespace PapersPleaseIntegration.Patches
                 try
                 {
                     var paper = ((Il2CppObjectBase)node.item).Cast<Game::play.day.booth.Paper>();
-                    if (paper.def?.fromTraveler == true || StampActionManager.IsVisaDocument(paper))
+                    string paperId = paper.def?.id;
+                    bool fingerprintPaper = string.Equals(paperId, "FingerprintsBlank",
+                        StringComparison.OrdinalIgnoreCase) ||
+                        string.Equals(paperId, "IdentityRecord", StringComparison.OrdinalIgnoreCase);
+                    if (!fingerprintPaper &&
+                        (paper.def?.fromTraveler == true || StampActionManager.IsVisaDocument(paper)))
                         documents.Add(paper);
                 }
                 catch (Exception)
