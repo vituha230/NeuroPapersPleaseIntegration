@@ -53,6 +53,10 @@ namespace PapersPleaseIntegration.Patches
         private static IntPtr walkContextTravelerPointer;
         private static string walkContextLeaveDirection;
         private static readonly HashSet<IntPtr> awaitingDocumentPointers = new();
+        private static int trackedTravelerDayId = -1;
+        private static IntPtr trackedTravelerPointer;
+        private static bool trackedTravelerHasDocuments;
+        private static bool noDocumentTraveller;
 
         public static bool IsAwaitingNextTraveler => awaitingNextTraveler;
 
@@ -74,8 +78,19 @@ namespace PapersPleaseIntegration.Patches
         internal static void TravelerLeft(Game::play.day.booth.Booth booth,
             string leaveDirection)
         {
-            if (!walkContextPending || booth?.day == null)
+            if (booth?.day == null)
                 return;
+
+            Plugin.Log.LogInfo(
+                $"Native traveler leave callback: day={booth.day.id}; documents={GetDocuments(booth).Count}; " +
+                $"awaitingNext={awaitingNextTraveler}; walkPending={walkContextPending}; noDocument={noDocumentTraveller}.");
+
+            if (!walkContextPending)
+            {
+                if (!awaitingNextTraveler && noDocumentTraveller)
+                    CompleteNoDocumentTraveler(booth, leaveDirection);
+                return;
+            }
             if (walkContextDayId != booth.day.id)
             {
                 ClearWalkContext();
@@ -143,6 +158,7 @@ namespace PapersPleaseIntegration.Patches
 
             var documents = GetDocuments(booth);
             IntPtr travelerPointer = booth.travelerEnt?.Pointer ?? IntPtr.Zero;
+            TrackNoDocumentTraveller(booth, documents);
 
             if (awaitingNextTraveler)
             {
@@ -192,6 +208,43 @@ namespace PapersPleaseIntegration.Patches
             Plugin.Log.LogInfo($"Registered player action '{registeredAction.Name}' after passport approval/denial.");
         }
 
+        private static void TrackNoDocumentTraveller(Game::play.day.booth.Booth booth,
+            List<Game::play.day.booth.Paper> documents)
+        {
+            int dayId = booth.day.id;
+            if (trackedTravelerDayId != dayId)
+            {
+                trackedTravelerDayId = dayId;
+                trackedTravelerPointer = IntPtr.Zero;
+                trackedTravelerHasDocuments = false;
+                noDocumentTraveller = false;
+            }
+
+            // The native traveler data object changes when a new person
+            // arrives, even though TravelerEnt itself is reused. A zero pointer
+            // during the exit transition must not be mistaken for an arrival.
+            IntPtr pointer = GetTravelerDataPointer(booth);
+            if (pointer == IntPtr.Zero)
+                return;
+
+            if (trackedTravelerPointer != pointer)
+            {
+                trackedTravelerPointer = pointer;
+                trackedTravelerHasDocuments = false;
+                noDocumentTraveller = false;
+            }
+
+            if (documents.Count > 0)
+            {
+                trackedTravelerHasDocuments = true;
+                noDocumentTraveller = false;
+            }
+            else if (!trackedTravelerHasDocuments)
+            {
+                noDocumentTraveller = true;
+            }
+        }
+
         private static bool CanGiveBack(Game::play.day.booth.Booth booth,
             List<Game::play.day.booth.Paper> documents)
         {
@@ -231,11 +284,29 @@ namespace PapersPleaseIntegration.Patches
             }
         }
 
+        private static IntPtr GetTravelerDataPointer(Game::play.day.booth.Booth booth)
+        {
+            IntPtr pointer = booth?.engine?.env?.traveler?.Pointer ?? IntPtr.Zero;
+            if (pointer == IntPtr.Zero)
+                pointer = booth?.travelerEnt?.traveler?.Pointer ?? IntPtr.Zero;
+            return pointer;
+        }
+
         private static bool IsNewTraveler(Game::play.day.booth.Booth booth,
             IntPtr travelerPointer, List<Game::play.day.booth.Paper> documents)
         {
+            IntPtr travelerDataPointer = GetTravelerDataPointer(booth);
+
+            // A traveller with no documents still represents a new arrival.
+            // Do not fall back to the reusable entity pointer here: it can
+            // remain unchanged or be reused while the old traveler exits.
             if (documents.Count == 0)
-                return false;
+                return travelerDataPointer != IntPtr.Zero &&
+                    travelerDataPointer != awaitingTravelerPointer;
+
+            IntPtr currentTravelerPointer = travelerDataPointer;
+            if (currentTravelerPointer == IntPtr.Zero)
+                currentTravelerPointer = travelerPointer;
 
             foreach (var paper in documents)
             {
@@ -246,7 +317,8 @@ namespace PapersPleaseIntegration.Patches
             // Do not treat a leaving traveler as a new arrival while the old
             // documents are still present. A changed traveler is sufficient
             // only when the current passport has no recorded decision yet.
-            if (travelerPointer == IntPtr.Zero || travelerPointer == awaitingTravelerPointer)
+            if (currentTravelerPointer == IntPtr.Zero ||
+                currentTravelerPointer == awaitingTravelerPointer)
                 return false;
 
             var passport = documents.Find(paper =>
@@ -428,12 +500,37 @@ namespace PapersPleaseIntegration.Patches
             }
         }
 
+        private static void CompleteNoDocumentTraveler(Game::play.day.booth.Booth booth,
+            string leaveDirection)
+        {
+            noDocumentTraveller = false;
+            trackedTravelerHasDocuments = true;
+            NeuroContext.Support("Traveller walks away");
+            Plugin.Log.LogInfo(
+                $"No-document traveller leave context: Traveller walks away; nativeLeaveDirection={leaveDirection}.");
+
+            awaitingNextTraveler = true;
+            awaitingDayId = booth.day?.id ?? -1;
+            awaitingTravelerPointer = trackedTravelerPointer != IntPtr.Zero
+                ? trackedTravelerPointer
+                : GetTravelerDataPointer(booth);
+            awaitingDocumentPointers.Clear();
+            DocumentActionManager.Reset();
+            StampActionManager.Reset();
+            StartDayActionManager.Reset();
+            Unregister();
+            Plugin.Log.LogInfo("No-document traveller finished; waiting to call next traveller.");
+            TryRegisterNextTraveller(booth);
+        }
+
         private static void CompleteTraveler(Game::play.day.booth.Booth booth,
             List<Game::play.day.booth.Paper> documents, IntPtr travelerPointer)
         {
             awaitingNextTraveler = true;
             awaitingDayId = booth.day?.id ?? -1;
-            awaitingTravelerPointer = travelerPointer;
+            awaitingTravelerPointer = GetTravelerDataPointer(booth);
+            if (awaitingTravelerPointer == IntPtr.Zero)
+                awaitingTravelerPointer = travelerPointer;
             awaitingDocumentPointers.Clear();
             foreach (var paper in documents)
                 awaitingDocumentPointers.Add(paper.Pointer);

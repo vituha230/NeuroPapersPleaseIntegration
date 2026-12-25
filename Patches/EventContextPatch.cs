@@ -18,6 +18,9 @@ namespace PapersPleaseIntegration.Patches
         private static readonly HashSet<string> sentEvents = new();
         private static readonly List<KeyValuePair<string, string>> pendingBorderEvents = new();
 
+        private const string NoDocumentsHintText =
+            "This entrant has no documents. You need to open rules book, go to basic rules page, enter inspection mode and connect [entrant must have passport]  with booth counter";
+
         internal static bool IsEventActive => eventActive;
 
         [HarmonyPatch(typeof(Game::play.day.border.Border), "update")]
@@ -273,6 +276,16 @@ namespace PapersPleaseIntegration.Patches
 
                 Plugin.Log.LogInfo(
                     $"Native engine papers added: type={type}; id={id}; def={defId}; day={__instance?.day?.id}.");
+
+                // Day 3's no-documents traveller receives a native hint after
+                // enough idle time. It is a paper, not a citation; forward the
+                // requested instructions without reading the hint document.
+                if (__instance?.day?.id == 3 &&
+                    string.Equals(defId, "HintMissing", StringComparison.OrdinalIgnoreCase))
+                {
+                    ResetIfNewDay(__instance.day.id);
+                    SendOnce(__instance.day.id, "no-documents-hint", NoDocumentsHintText);
+                }
             }
         }
 

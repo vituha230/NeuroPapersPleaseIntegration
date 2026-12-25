@@ -66,6 +66,9 @@ namespace PapersPleaseIntegration.Patches
         private static int arrivalContextLastDocumentCount = -1;
         private static readonly HashSet<IntPtr> announcedArrivalPapers = new();
         private static readonly HashSet<string> announcedItemIds = new();
+        private static readonly HashSet<IntPtr> counterPaperPointersSeen = new();
+        private static readonly HashSet<string> nativeAddedPaperIds = new();
+        private static int counterTrackingDayId = -1;
         private static bool additionalContextPending;
         private static double additionalContextStartedAt;
         private static double additionalContextReadySince = -1;
@@ -77,6 +80,27 @@ namespace PapersPleaseIntegration.Patches
         {
             TrackArrivalContext(__instance);
             Track(__instance);
+        }
+
+        [HarmonyPatch(typeof(Game::play.day.booth.Booth), "engine_onPapersAdded")]
+        [HarmonyPostfix]
+        private static void TrackNativePaperAdditions(
+            Game::play.day.booth.Booth __instance, Game::Array __0)
+        {
+            if (__instance?.day == null || __0 == null)
+                return;
+
+            ResetCounterTrackingForDay(__instance.day.id);
+            for (int i = 0; i < __0.length; i++)
+            {
+                string id = GetNativePaperId(__0.__get(i));
+                if (string.IsNullOrWhiteSpace(id))
+                    continue;
+
+                nativeAddedPaperIds.Add(id);
+                Plugin.Log.LogInfo(
+                    $"Native paper addition marked for counter context: id={id}; day={__instance.day.id}.");
+            }
         }
 
         private static void Track(Game::play.day.booth.Booth booth)
@@ -139,8 +163,10 @@ namespace PapersPleaseIntegration.Patches
                 try
                 {
                     var paper = ((Il2CppObjectBase)node.item).Cast<Game::play.day.booth.Paper>();
+                    bool isHint = string.Equals(paper.def?.id, "HintMissing",
+                        StringComparison.OrdinalIgnoreCase);
                     bool isCitation = CitationContextPatch.IsCitationItem(paper.deskItem);
-                    if (!isCitation &&
+                    if (!isHint && !isCitation &&
                         (paper.def?.fromTraveler == true || paper.def?.id == "Passport" ||
                          (includeAdditional && IsPotentialAdditionalTravellerPaper(paper))))
                         documents.Add(paper);
@@ -190,7 +216,7 @@ namespace PapersPleaseIntegration.Patches
             if (arrivalDayId != booth.day.id || arrivalTravelerPointer != travelerPointer)
             {
                 if (arrivalDayId != booth.day.id)
-                    announcedItemIds.Clear();
+                    ResetCounterTrackingForDay(booth.day.id);
 
                 arrivalDayId = booth.day.id;
                 arrivalTravelerPointer = travelerPointer;
@@ -230,13 +256,25 @@ namespace PapersPleaseIntegration.Patches
                 }
             }
 
-            // A staying item can remain on the desk for later travellers.
-            // Remember its stable native definition ID so it is not announced
-            // again, while passport/traveller documents still arrive normally.
-            arrivalDocuments = arrivalDocuments.FindAll(paper =>
-                IsTravellerOriginPaper(paper) || !WasItemAnnounced(paper));
+            // Native additions are the actual arrival set. In particular, a
+            // second traveller may provide only a passport while initialPaperIds
+            // still contains stale IDs from the previous traveller.
+            foreach (var paper in documents)
+            {
+                if (IsNativeAddedPaper(paper) && !arrivalDocuments.Contains(paper))
+                    arrivalDocuments.Add(paper);
+            }
 
-            bool allExpectedPapersPresent = initialPaperIds.Count == 0 ||
+            // A staying item can remain on the desk for later travellers.
+            // Once its pointer has been seen, do not announce it again merely
+            // because it is a traveller-origin document or has a known def ID.
+            arrivalDocuments = arrivalDocuments.FindAll(paper =>
+                !counterPaperPointersSeen.Contains(paper.Pointer) &&
+                (IsTravellerOriginPaper(paper) || IsNativeAddedPaper(paper) ||
+                 !WasItemAnnounced(paper)));
+
+            bool hasNativeArrival = arrivalDocuments.Exists(IsNativeAddedPaper);
+            bool allExpectedPapersPresent = hasNativeArrival || initialPaperIds.Count == 0 ||
                 initialPaperIds.TrueForAll(id => documents.Exists(item => MatchesInitialPaper(item, id)));
             if (arrivalDocuments.Count == 0 && allExpectedPapersPresent)
             {
@@ -284,14 +322,21 @@ namespace PapersPleaseIntegration.Patches
                 MarkItemAnnounced(paper);
             }
             arrivalContextPending = false;
-            Plugin.Log.LogInfo($"Traveller arrival context sent: {list}; initialPapers={initialPaperIds.Count}; timeoutFallback={timeoutFallback}.");
+            Plugin.Log.LogInfo(
+                $"Traveller arrival context sent: {list}; initialPapers={initialPaperIds.Count} ({string.Join(", ", initialPaperIds)}); " +
+                $"nativeArrival={hasNativeArrival}; timeoutFallback={timeoutFallback}.");
         }
 
         private static void TrackAdditionalItems(
             List<Game::play.day.booth.Paper> documents)
         {
+            // A native addition can be a replacement document of a type that
+            // was already announced after interrogation. Do not suppress it
+            // merely because the definition ID is already in announcedItemIds.
             var newPapers = documents.FindAll(paper =>
-                !announcedArrivalPapers.Contains(paper.Pointer) && !WasItemAnnounced(paper));
+                !announcedArrivalPapers.Contains(paper.Pointer) &&
+                !counterPaperPointersSeen.Contains(paper.Pointer) &&
+                (IsNativeAddedPaper(paper) || !WasItemAnnounced(paper)));
             if (newPapers.Count == 0)
             {
                 additionalContextPending = false;
@@ -363,9 +408,73 @@ namespace PapersPleaseIntegration.Patches
 
         private static void MarkItemAnnounced(Game::play.day.booth.Paper paper)
         {
+            counterPaperPointersSeen.Add(paper.Pointer);
+            nativeAddedPaperIds.RemoveWhere(id => MatchesNativePaperId(paper, id));
             string id = ItemId(paper);
             if (!string.IsNullOrWhiteSpace(id))
                 announcedItemIds.Add(id);
+        }
+
+        private static void ResetCounterTrackingForDay(int dayId)
+        {
+            if (counterTrackingDayId == dayId)
+                return;
+
+            counterTrackingDayId = dayId;
+            announcedItemIds.Clear();
+            counterPaperPointersSeen.Clear();
+            nativeAddedPaperIds.Clear();
+        }
+
+        private static string GetNativePaperId(object value)
+        {
+            if (value == null)
+                return null;
+
+            try
+            {
+                var enginePaper = ((Il2CppObjectBase)value).Cast<Game::play.day.EnginePaper>();
+                if (enginePaper != null)
+                    return enginePaper.idWithIndex ?? enginePaper.def?.id;
+            }
+            catch (Exception)
+            {
+            }
+
+            try
+            {
+                var paper = ((Il2CppObjectBase)value).Cast<Game::play.day.booth.Paper>();
+                if (paper != null)
+                    return paper.idWithIndex ?? paper.def?.id;
+            }
+            catch (Exception)
+            {
+            }
+            return null;
+        }
+
+        private static bool IsNativeAddedPaper(Game::play.day.booth.Paper paper)
+        {
+            if (paper == null)
+                return false;
+
+            foreach (string id in nativeAddedPaperIds)
+            {
+                if (MatchesNativePaperId(paper, id))
+                    return true;
+            }
+            return false;
+        }
+
+        private static bool MatchesNativePaperId(
+            Game::play.day.booth.Paper paper, string id)
+        {
+            if (paper == null || string.IsNullOrWhiteSpace(id))
+                return false;
+
+            return string.Equals(id, paper.idWithIndex, StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(id, paper.def?.id, StringComparison.OrdinalIgnoreCase) ||
+                MatchesInitialPaper(paper, id);
         }
 
         private static List<string> GetInitialPaperIds(Game::play.day.booth.Booth booth)

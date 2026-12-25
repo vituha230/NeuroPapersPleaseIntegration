@@ -733,8 +733,8 @@ namespace PapersPleaseIntegration.Patches
                 string baseStatus = colon >= 0 ? baseText.Substring(colon + 1).Trim() : "";
                 if (colon >= 0 && string.Equals(baseStatus, "OK", StringComparison.OrdinalIgnoreCase))
                     baseText = baseText.Substring(0, colon + 1) + " " + string.Join(", ", conditions);
-                else
-                    baseText += " (" + string.Join(", ", conditions) + ")";
+                // The native status text already contains conditions such as
+                // COLD HUNGRY. Do not append a duplicate parenthetical list.
             }
             return baseText;
         }

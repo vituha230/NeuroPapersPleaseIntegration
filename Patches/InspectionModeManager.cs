@@ -221,10 +221,10 @@ namespace PapersPleaseIntegration.Patches
             try
             {
                 if (ActionSuspension.IsSuspended || sessionActive || startBusy ||
-                    booth?.day == null || booth.papers?.length <= 0 ||
+                    booth?.day == null || booth?.inspectUi == null ||
                     booth.introRevealTextEnt?.visible != false ||
                     GiveBackActionManager.IsAwaitingNextTraveler ||
-                    !CanOpenNativeButton(booth))
+                    !CanOpenInspectionUi(booth))
                 {
                     UnregisterAction();
                     return;
@@ -255,7 +255,20 @@ namespace PapersPleaseIntegration.Patches
         {
             return !sessionActive && !startBusy && !ActionSuspension.IsSuspended &&
                 booth?.day != null && !GiveBackActionManager.IsAwaitingNextTraveler &&
-                CanOpenNativeButton(booth) && WebsocketConnection.Instance != null;
+                CanOpenInspectionUi(booth) && WebsocketConnection.Instance != null;
+        }
+
+        private static bool CanOpenInspectionUi(Game::play.day.booth.Booth booth)
+        {
+            try
+            {
+                var ui = booth?.inspectUi;
+                return ui != null && !ui.disabled && !ui.get_open();
+            }
+            catch (Exception)
+            {
+                return false;
+            }
         }
 
         private static bool CanOpenNativeButton(Game::play.day.booth.Booth booth)
@@ -327,11 +340,64 @@ namespace PapersPleaseIntegration.Patches
 
             if (!CanStart(booth))
             {
+                // A drawn rulebook can cover or replace the normal open-button
+                // geometry. The native UI and its open callback are still valid,
+                // so use them directly for this rulebook-initiated handoff.
+                if (TryOpenInspectionDirectly(booth))
+                    yield break;
+
+                string buttonState;
+                try
+                {
+                    var ui = booth?.inspectUi;
+                    buttonState = $"disabled={ui?.disabled}; open={ui?.get_open()}; " +
+                        $"hitRect={ui?.getOpenButtonHitRect() != null}; " +
+                        $"center={ui?.autoGetOpenButtonCenter() != null}";
+                }
+                catch (Exception ex)
+                {
+                    buttonState = ex.Message;
+                }
+
                 rulebook = null;
-                Plugin.Log.LogWarning("Rulebook Inspection mode handoff could not find the native inspect button.");
+                Plugin.Log.LogWarning(
+                    $"Rulebook Inspection mode handoff could not find the native inspect button ({buttonState}).");
                 yield break;
             }
             StartInternal(booth, true);
+        }
+
+        private static bool TryOpenInspectionDirectly(Game::play.day.booth.Booth booth,
+            bool startAlreadyBusy = false)
+        {
+            var ui = booth?.inspectUi;
+            if (ui == null || ui.disabled || ui.get_open() || sessionActive ||
+                (!startAlreadyBusy && startBusy) || ActionSuspension.IsSuspended ||
+                booth?.day == null ||
+                GiveBackActionManager.IsAwaitingNextTraveler || WebsocketConnection.Instance == null)
+                return false;
+
+            try
+            {
+                startBusy = true;
+                UnregisterAction();
+                ui.set_open(true);
+                booth.inspectUi_onOpen();
+                if (!sessionActive)
+                    Begin(booth);
+                Plugin.Log.LogInfo(
+                    "Inspection mode: opened the native InspectUi directly because button geometry was unavailable.");
+                return true;
+            }
+            catch (Exception ex)
+            {
+                Plugin.Log.LogWarning($"Rulebook direct InspectUi opening failed: {ex}");
+                return false;
+            }
+            finally
+            {
+                startBusy = false;
+            }
         }
 
         private static IEnumerator PressOpenButton(Game::play.day.booth.Booth booth)
@@ -344,9 +410,17 @@ namespace PapersPleaseIntegration.Patches
             {
                 var ui = booth?.inspectUi;
                 if (sessionActive || ActionSuspension.IsSuspended ||
-                    !CanOpenNativeButton(booth))
+                    !CanOpenInspectionUi(booth))
                 {
-                    Plugin.Log.LogWarning("Inspection mode action: the native inspect button is no longer available.");
+                    Plugin.Log.LogWarning("Inspection mode could not open: native InspectUi is unavailable.");
+                }
+                else if (!CanOpenNativeButton(booth))
+                {
+                    // Documents are not required for inspection. If native
+                    // button geometry is missing, use the guarded direct path.
+                    clicked = TryOpenInspectionDirectly(booth, true);
+                    if (!clicked)
+                        Plugin.Log.LogWarning("Inspection mode could not open: direct native InspectUi fallback failed.");
                 }
                 else
                 {
@@ -585,6 +659,7 @@ namespace PapersPleaseIntegration.Patches
             switch (field)
             {
                 case "ExpirationDate": friendlyField = "expiration date"; break;
+                case "UseDate": friendlyField = "valid on"; break;
                 case "BirthDate": friendlyField = "date of birth"; break;
                 case "IssuingCity": friendlyField = "issuing city"; break;
                 case "IdNumber": friendlyField = "ID number"; break;
