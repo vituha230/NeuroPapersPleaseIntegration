@@ -54,6 +54,14 @@ namespace PapersPleaseIntegration.Patches
                 RestoreIfNeeded();
         }
 
+        // The next day's bulletin is the boundary where normal registration
+        // resumes. Clear the flag without restoring the previous day's actions;
+        // the day-start sequence and Booth trackers register the new day's set.
+        internal static void ClearDayEndSuspension()
+        {
+            dayEndSuspended = false;
+        }
+
         private static void SuspendAll()
         {
             DocumentActionManager.Suspend();

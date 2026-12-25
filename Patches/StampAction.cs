@@ -332,7 +332,7 @@ namespace PapersPleaseIntegration.Patches
                 }
 
                 success = true;
-                NeuroContext.Support(approved ? "Approved passport" : "Denied passport");
+                NeuroContext.Support(approved ? "Approved visa" : "Denied visa");
                 Plugin.Log.LogInfo($"{paper.def?.id}: {(approved ? "approved" : "denied")} action completed.");
             }
             finally

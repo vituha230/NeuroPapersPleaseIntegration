@@ -45,6 +45,7 @@ namespace PapersPleaseIntegration.Patches
                 generation++;
                 activeBorder = null;
                 StartDayActionManager.Reset();
+                ActionSuspension.ClearDayEndSuspension();
                 Plugin.Log.LogInfo($"Bulletin sequence: found {paper.def?.id} on day {activeDayId}.");
             }
 

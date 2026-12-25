@@ -203,6 +203,24 @@ namespace PapersPleaseIntegration.Patches
                 return debugSave;
             }
 
+            if (requestedDay == 1)
+            {
+                if (newGame != null)
+                {
+                    Plugin.Log.LogInfo(
+                        $"Debug start day 1 was not found; available days={string.Join(",", availableDays)}. " +
+                        "Starting a new game.");
+                    return newGame;
+                }
+
+                // Never silently continue a later save when day 1 was
+                // requested but is not available.
+                Plugin.Log.LogWarning(
+                    $"Debug start day 1 was not found and no NEW button is available; " +
+                    $"available days={string.Join(",", availableDays)}.");
+                return null;
+            }
+
             if (latestSave != null)
             {
                 if (requestedDay > 0)
@@ -265,26 +283,41 @@ namespace PapersPleaseIntegration.Patches
 
             contextIntro = intro;
             contextPageIndex = intro.pageIndex;
+            Plugin.Log.LogInfo(
+                $"Intro page trace: pointer={intro.Pointer}; page={intro.pageIndex}; " +
+                $"pages={intro.pages?.length ?? -1}; nextVisible={intro.nexButton?.buttonVisible}; " +
+                $"allowSkip={intro.allowSkip}; visible={intro.visible}; parentNull={intro.parent == null}.");
             NeuroContext.Intro(intro);
         }
 
         private static IEnumerator AdvanceIntro(Game::play.screen.Intro intro)
         {
-            // Advance each page only after its next button becomes visible.
-            for (int i = 0; i < 20 && intro.visible && !introDone && intro.parent != null; i++)
+            try
             {
-                if (Plugin.no_inputs)
-                    yield break;
+                // Do not use a fixed iteration budget here. Waiting for the
+                // native NEXT button to appear consumes iterations, and a
+                // short budget can expire before the last intro pages.
+                while (!Plugin.no_inputs && !introDone && intro.visible && intro.parent != null)
+                {
+                    yield return new WaitForSecondsRealtime(ClickDelay(1.5f));
 
-                yield return new WaitForSecondsRealtime(ClickDelay(1.5f));
+                    if (Plugin.no_inputs || introDone || !intro.visible || intro.parent == null)
+                        yield break;
 
-                if (Plugin.no_inputs || introDone || !intro.visible || intro.parent == null)
-                    yield break;
+                    if (intro.nexButton == null || !intro.nexButton.buttonVisible)
+                        continue;
 
-                if (intro.nexButton == null || !intro.nexButton.buttonVisible)
-                    continue;
-
-                intro.nexButton_onClick(intro.nexButton);
+                    int clickedPage = intro.pageIndex;
+                    intro.nexButton_onClick(intro.nexButton);
+                    Plugin.Log.LogInfo(
+                        $"Intro NEXT clicked: pointer={intro.Pointer}; page={clickedPage}.");
+                }
+            }
+            finally
+            {
+                // A later Intro.update can start a fresh coroutine if the
+                // native screen is still present but NEXT was not ready.
+                introStarted = false;
             }
         }
 

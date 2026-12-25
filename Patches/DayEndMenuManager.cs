@@ -103,6 +103,12 @@ namespace PapersPleaseIntegration.Patches
 
             activeBudget = __instance;
             activeDayId = __instance.day.id;
+
+            // The native day-end screen disables checkpoint controls as soon
+            // as it appears. Suspend normal actions then, not only when the
+            // optional expense force is eventually created.
+            ActionSuspension.SetDayEndSuspended(true);
+
             if (!IsReady(__instance))
                 return;
 
@@ -199,7 +205,6 @@ namespace PapersPleaseIntegration.Patches
 
             try
             {
-                ActionSuspension.SetDayEndSuspended(true);
                 if (windowHost == null)
                 {
                     windowHost = new GameObject("DayEndForceHost")

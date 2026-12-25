@@ -45,6 +45,13 @@ namespace PapersPleaseIntegration.Patches
         private static bool awaitingNextTraveler;
         private static int awaitingDayId = -1;
         private static IntPtr awaitingTravelerPointer;
+        private static bool walkContextApproved;
+        private static bool walkContextPending;
+        private static bool walkContextObserved;
+        private static bool giveBackContextSent;
+        private static int walkContextDayId = -1;
+        private static IntPtr walkContextTravelerPointer;
+        private static string walkContextLeaveDirection;
         private static readonly HashSet<IntPtr> awaitingDocumentPointers = new();
 
         public static bool IsAwaitingNextTraveler => awaitingNextTraveler;
@@ -56,6 +63,64 @@ namespace PapersPleaseIntegration.Patches
             Track(__instance);
         }
 
+        [HarmonyPatch(typeof(Game::play.day.border.Border), "booth_onTravelerLeaves")]
+        [HarmonyPostfix]
+        private static void TrackTravelerLeaves(Game::play.day.border.Border __instance,
+            string __0)
+        {
+            TravelerLeft(__instance?.booth, __0);
+        }
+
+        internal static void TravelerLeft(Game::play.day.booth.Booth booth,
+            string leaveDirection)
+        {
+            if (!walkContextPending || booth?.day == null)
+                return;
+            if (walkContextDayId != booth.day.id)
+            {
+                ClearWalkContext();
+                return;
+            }
+
+            IntPtr currentTravelerPointer = booth.travelerEnt?.Pointer ?? IntPtr.Zero;
+            if (walkContextTravelerPointer != IntPtr.Zero &&
+                currentTravelerPointer != IntPtr.Zero &&
+                currentTravelerPointer != walkContextTravelerPointer)
+            {
+                ClearWalkContext();
+                return;
+            }
+
+            // The native exit can begin during the last drag wait. Remember
+            // it, but keep the context order: give-back first, walking second.
+            walkContextObserved = true;
+            walkContextLeaveDirection = leaveDirection;
+            SendPendingWalkContext();
+        }
+
+        private static void SendPendingWalkContext()
+        {
+            if (!walkContextPending || !walkContextObserved || !giveBackContextSent)
+                return;
+
+            string context = walkContextApproved
+                ? "Traveller walks through"
+                : "Traveller walks away";
+            NeuroContext.Support(context);
+            Plugin.Log.LogInfo(
+                $"Traveller leave context: {context}; approval={(walkContextApproved ? "approved" : "denied")}; " +
+                $"nativeLeaveDirection={walkContextLeaveDirection}; travelerPointer={walkContextTravelerPointer}.");
+            ClearWalkContext();
+        }
+
+        private static void ClearWalkContext()
+        {
+            walkContextPending = false;
+            walkContextObserved = false;
+            walkContextTravelerPointer = IntPtr.Zero;
+            walkContextLeaveDirection = null;
+        }
+
         private static void Track(Game::play.day.booth.Booth booth)
         {
             if (ActionSuspension.IsSuspended)
@@ -63,6 +128,9 @@ namespace PapersPleaseIntegration.Patches
 
             if (booth?.day == null)
                 return;
+
+            if (walkContextPending && walkContextDayId != booth.day.id)
+                ClearWalkContext();
 
             if (awaitingNextTraveler && awaitingDayId != booth.day.id)
             {
@@ -84,6 +152,7 @@ namespace PapersPleaseIntegration.Patches
                     awaitingDayId = -1;
                     awaitingTravelerPointer = IntPtr.Zero;
                     awaitingDocumentPointers.Clear();
+                    ClearWalkContext();
                     StartDayActionManager.CancelNextTraveller();
                     Plugin.Log.LogInfo("New traveler arrived; document actions can be registered again.");
                 }
@@ -143,6 +212,25 @@ namespace PapersPleaseIntegration.Patches
             }
         }
 
+        private static bool IsPassportApproved(Game::play.day.booth.Booth booth,
+            List<Game::play.day.booth.Paper> documents)
+        {
+            var passport = documents.Find(paper =>
+                string.Equals(paper.def?.id, "Passport", StringComparison.OrdinalIgnoreCase));
+            if (passport == null)
+                return false;
+
+            try
+            {
+                return booth.engine?.getPaperApproval(passport.idWithIndex)?.isApproved() == true;
+            }
+            catch (Exception ex)
+            {
+                Plugin.Log.LogWarning($"Could not read passport approval for walk context: {ex.Message}");
+                return false;
+            }
+        }
+
         private static bool IsNewTraveler(Game::play.day.booth.Booth booth,
             IntPtr travelerPointer, List<Game::play.day.booth.Paper> documents)
         {
@@ -194,11 +282,20 @@ namespace PapersPleaseIntegration.Patches
 
         public static void Start(Game::play.day.booth.Booth booth)
         {
+            var documents = GetDocuments(booth);
             if (ActionSuspension.IsSuspended || busy || booth?.travelerEnt == null ||
-                awaitingNextTraveler || !CanGiveBack(booth, GetDocuments(booth)))
+                awaitingNextTraveler || !CanGiveBack(booth, documents))
                 return;
 
+            walkContextApproved = IsPassportApproved(booth, documents);
+            walkContextPending = true;
+            walkContextObserved = false;
+            giveBackContextSent = false;
+            walkContextDayId = booth.day?.id ?? -1;
+            walkContextTravelerPointer = booth.travelerEnt.Pointer;
+            walkContextLeaveDirection = null;
             busy = true;
+            Plugin.Log.LogInfo("Give back started; the context will be sent after the drag sequence.");
             if (MainThreadUtil.Instance == null)
                 MainThreadUtil.Setup();
             MainThreadUtil.Instance.StartCoroutine(RunGiveBack(booth));
@@ -295,17 +392,33 @@ namespace PapersPleaseIntegration.Patches
                     Plugin.Log.LogInfo($"Give back: {paper.idWithIndex} wasGiven={item.get_wasGiven()}; finalWorld={Point(item.worldPos())}; finalRect={Rect(item.worldRect())}; remainingDocuments={GetDocuments(booth).Count}.");
                 }
 
-                yield return new WaitForSecondsRealtime(0.75f);
                 var remaining = GetDocuments(booth);
                 bool allGiven = remaining.Count == 0 || documents.TrueForAll(paper =>
                     paper.deskItem == null || paper.deskItem.get_wasGiven());
+                if (!allGiven)
+                {
+                    // Give the native removal callback one final chance to
+                    // finish before deciding that the drag sequence failed.
+                    yield return new WaitForSecondsRealtime(0.75f);
+                    remaining = GetDocuments(booth);
+                    allGiven = remaining.Count == 0 || documents.TrueForAll(paper =>
+                        paper.deskItem == null || paper.deskItem.get_wasGiven());
+                }
+
                 if (allGiven)
                 {
+                    // This is deliberately after the last document's drag,
+                    // not at action start or after the traveller leaves.
                     NeuroContext.Support("Gave back all documents");
+                    giveBackContextSent = true;
+                    Plugin.Log.LogInfo("Give back drag sequence completed; sent the give-back context.");
+                    SendPendingWalkContext();
+                    yield return new WaitForSecondsRealtime(0.75f);
                     CompleteTraveler(booth, documents, traveler?.Pointer ?? IntPtr.Zero);
                 }
                 else
                 {
+                    ClearWalkContext();
                     Plugin.Log.LogWarning($"Give back action could not confirm every document; remaining={remaining.Count}.");
                 }
             }

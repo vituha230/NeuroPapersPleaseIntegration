@@ -12,7 +12,7 @@ namespace PapersPleaseIntegration.Patches
     {
         public static void Intro(Game::play.screen.Intro intro)
         {
-            Send("Game lore", intro.textField?.label?.text);
+            Send(null, intro.textField?.label?.text, false);
         }
 
         public static void Confirmation(Game::play.screen.Confirm confirm)
