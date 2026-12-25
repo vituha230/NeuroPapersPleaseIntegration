@@ -1,0 +1,623 @@
+extern alias Game;
+
+using System;
+using System.Collections.Generic;
+using Il2CppInterop.Runtime.InteropTypes;
+using NeuroSdk.Messages.Outgoing;
+using NeuroSdk.Websocket;
+
+namespace PapersPleaseIntegration.Patches
+{
+    internal static class NeuroContext
+    {
+        public static void Intro(Game::play.screen.Intro intro)
+        {
+            Send("Game lore", intro.textField?.label?.text);
+        }
+
+        public static void Confirmation(Game::play.screen.Confirm confirm)
+        {
+            Send("Confirmation", confirm.messageTextField?.text, false);
+        }
+
+        public static void Support(string text)
+        {
+            Send(null, text, false);
+        }
+
+        public static string GetClockText(Game::play.day.booth.Booth booth)
+        {
+            if (booth?.day == null)
+                return null;
+
+            var console = booth.consoleEnt;
+            var env = booth.get_boothEnv();
+            double nowDate = env?.get_nowDate() ?? double.NaN;
+            double hour = console?.get_hour() ?? double.NaN;
+            double consoleDate = console?.date ?? double.NaN;
+            string dateText = console?.dateTextField?.text;
+            string time = FormatClockHour(hour);
+
+            if (time == null && !double.IsNaN(nowDate))
+            {
+                var date = Game::Date.fromTime(nowDate);
+                time = $"{date.getHours():00}:{date.getMinutes():00}";
+            }
+
+            if (string.IsNullOrWhiteSpace(dateText) && !double.IsNaN(nowDate))
+                dateText = FormatClockDate(Game::Date.fromTime(nowDate));
+
+            Plugin.Log.LogInfo($"Check clock: nowDate={nowDate}; consoleHour={hour}; consoleDate={consoleDate}; dateText={dateText}; time={time}");
+
+            if (time == null && string.IsNullOrWhiteSpace(dateText))
+                return null;
+
+            return $"Time: {time ?? "unavailable"}\nDate: {dateText ?? "unavailable"}";
+        }
+
+        private static string FormatClockHour(double hour)
+        {
+            if (double.IsNaN(hour) || double.IsInfinity(hour))
+                return null;
+
+            double normalized = hour % 24;
+            if (normalized < 0)
+                normalized += 24;
+
+            int hours = (int)Math.Floor(normalized);
+            int minutes = (int)Math.Round((normalized - hours) * 60,
+                MidpointRounding.AwayFromZero);
+            if (minutes == 60)
+            {
+                hours = (hours + 1) % 24;
+                minutes = 0;
+            }
+
+            return $"{hours:00}:{minutes:00}";
+        }
+
+        private static string FormatClockDate(Game::Date date)
+        {
+            if (date == null)
+                return null;
+
+            string[] months =
+            {
+                "January", "February", "March", "April", "May", "June",
+                "July", "August", "September", "October", "November", "December"
+            };
+            int month = date.getMonth();
+            string monthName = month >= 0 && month < months.Length
+                ? months[month]
+                : month.ToString();
+            return $"{monthName} {date.getDate()}, {date.getFullYear()}";
+        }
+
+        public static void Document(Game::play.day.booth.Booth booth,
+            Game::play.day.booth.Paper paper)
+        {
+            var env = paper.boothEnv ?? booth.engine?.env;
+            if (env?.facts == null || string.IsNullOrEmpty(paper.def?.id))
+                return;
+
+            string prefix = paper.def.id + "/";
+            var paths = new List<string>();
+            try
+            {
+                var inspectables = booth.getAllVisibleInspectables(null);
+                if (inspectables != null)
+                {
+                    for (int i = 0; i < inspectables.length; i++)
+                    {
+                        var inspectable = ((Il2CppObjectBase)inspectables[i]).Cast<Game::play.day.booth.Inspectable>();
+                        string path = inspectable.factPath;
+                        if (path?.StartsWith(prefix, StringComparison.Ordinal) == true &&
+                            path.Length > prefix.Length && inspectable.selectable)
+                            paths.Add(path);
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                Plugin.Log.LogWarning($"Document visible-field trace failed: {ex.Message}");
+            }
+
+            // Before the inspection overlay opens, the game does not expose its
+            // inner inspectables. In that case, use the document's own facts and
+            // omit the internal visibility facts.
+            if (paths.Count == 0)
+            {
+                var map = env.facts.facts;
+                if (map?._keys != null && map.vals != null)
+                {
+                    for (int i = 0; i < map._keys.Length && i < map.vals.Length; i++)
+                    {
+                        string path = map._keys[i];
+                        if (path?.StartsWith(prefix, StringComparison.Ordinal) != true ||
+                            path.Length <= prefix.Length)
+                            continue;
+
+                        string field = path.Substring(prefix.Length);
+                        if (field == "Visible" || field == "Exists" || field.Contains("/"))
+                            continue;
+                        paths.Add(path);
+                    }
+                }
+            }
+
+            var parts = new List<string>();
+            foreach (string path in paths)
+            {
+                var value = env.facts.getValue(path);
+                string text = value?.localizedText;
+                if (string.IsNullOrWhiteSpace(text))
+                    text = value?.text;
+                if (string.IsNullOrWhiteSpace(text))
+                    continue;
+
+                string field = path.Substring(prefix.Length);
+                parts.Add($"{FriendlyField(field)}: {text}");
+            }
+
+            if (parts.Count > 0)
+                Send(paper.def.id, string.Join("\n", parts));
+        }
+
+        private static string FriendlyField(string field)
+        {
+            switch (field)
+            {
+                case "BirthDate":
+                    return "Date of birth";
+                case "ExpirationDate":
+                    return "Expiration date";
+                case "IdNumber":
+                    return "ID number";
+                case "IssuingCity":
+                    return "Issuing city";
+                default:
+                    return field;
+            }
+        }
+
+        public static void Newspaper(Game::play.screen.NewsScreen screen)
+        {
+            var day = screen.day;
+            if (day == null)
+                return;
+
+            var parts = new List<string>();
+            Add(parts, day.title);
+
+            // The walk-to-work screen has the newspaper articles. The official
+            // bulletin is a separate, movable paper later in the day.
+            if (day.news?.articles != null)
+            {
+                for (int i = 0; i < day.news.articles.length; i++)
+                    AddValue(parts, day.news.articles[i]);
+            }
+
+            Send("Newspaper", string.Join("\n\n", parts));
+        }
+
+        public static void DayStart(Game::play.screen.DayScreen screen)
+        {
+            string date = screen.booth?.introRevealTextEnt?.label?.text;
+            if (string.IsNullOrWhiteSpace(date) && screen.day != null)
+                date = $"Day {screen.day.id}";
+
+            Send("Day start", date);
+        }
+
+        public static void BulletinPage(Game::play.day.booth.Booth booth,
+            Game::play.day.booth.Paper paper)
+        {
+            var day = booth?.day;
+            if (day == null || paper?.def?.pages == null)
+                return;
+
+            int pageIndex = paper.get_page();
+            if (pageIndex < 0 || pageIndex >= paper.def.pages.length)
+                return;
+
+            var page = ((Il2CppObjectBase)paper.def.pages[pageIndex]).Cast<Game::data.Page>();
+            var parts = new List<string>();
+            AddImagePageText(parts, page);
+
+            string date = booth.introRevealTextEnt?.label?.text;
+            if (page.marks != null)
+            {
+                for (int i = 0; i < page.marks.length; i++)
+                {
+                    var mark = ((Il2CppObjectBase)page.marks[i]).Cast<Game::data.Mark>();
+                    string text = mark.text;
+                    if (string.IsNullOrWhiteSpace(text))
+                        continue;
+
+                    if (text == "$NowDate")
+                    {
+                        if (paper.autoGetSequentialPageIndex() != 0)
+                            Add(parts, date);
+                        continue;
+                    }
+
+                    if (text.StartsWith("$PageNumber", StringComparison.Ordinal))
+                    {
+                        continue;
+                    }
+
+                    int noticeIndex = PlaceholderIndex(text, "$Notice");
+                    if (noticeIndex >= 0)
+                    {
+                        if (day.bulletin != null && noticeIndex < day.bulletin.length)
+                            AddValue(parts, day.bulletin[noticeIndex]);
+                        continue;
+                    }
+
+                    int newsIndex = PlaceholderIndex(text, "$News");
+                    if (newsIndex >= 0)
+                    {
+                        if (day.news?.articles != null && newsIndex < day.news.articles.length)
+                            AddNewsName(parts, day.news.articles[newsIndex]);
+                        continue;
+                    }
+
+                    // Actual prose marks are safe to send; unresolved fact
+                    // placeholders and navigation images are not player prose.
+                    if (!text.StartsWith("$", StringComparison.Ordinal))
+                        Add(parts, text);
+                }
+            }
+
+            int sequentialPage = paper.autoGetSequentialPageIndex();
+            int sequentialCount = paper.nav?.autoGetSequentialPageCount() ?? paper.def.pages.length;
+            Send($"Official bulletin page {sequentialPage + 1}/{sequentialCount}",
+                string.Join("\n\n", parts));
+        }
+
+        public static string RulebookPageState(Game::play.day.booth.Booth booth,
+            Game::play.day.booth.Paper paper)
+        {
+            if (booth?.day == null || paper?.def?.pages == null)
+                return null;
+
+            int pageIndex = paper.get_page();
+            if (pageIndex < 0 || pageIndex >= paper.def.pages.length)
+                return null;
+
+            var page = ((Il2CppObjectBase)paper.def.pages[pageIndex]).Cast<Game::data.Page>();
+            string pageId = page.id;
+            var parts = new List<string>();
+            Add(parts, pageId == "home" ? "Rules book. Homepage" : FriendlyPageName(pageId));
+
+            var facts = (paper.boothEnv ?? booth.engine?.env)?.facts;
+            bool upgradeContent = false;
+            if (page.marks != null)
+            {
+                for (int i = 0; i < page.marks.length; i++)
+                {
+                    var mark = ((Il2CppObjectBase)page.marks[i]).Cast<Game::data.Mark>();
+
+                    // Links are navigation, not prose. On the documents index,
+                    // their text is still a useful list of recognized documents.
+                    if (!string.IsNullOrEmpty(mark.link))
+                    {
+                        if (pageId == "docs" && !string.IsNullOrWhiteSpace(mark.text) &&
+                            mark.link != "home" && !mark.link.StartsWith("#", StringComparison.Ordinal))
+                            Add(parts, mark.text);
+                        continue;
+                    }
+
+                    if (!string.IsNullOrWhiteSpace(mark.text))
+                    {
+                        if (mark.text.StartsWith("$", StringComparison.Ordinal))
+                        {
+                            bool added = AddRulebookFact(parts, paper, facts,
+                                mark.text.Substring(1));
+                            if (pageId == "booth" &&
+                                mark.text.StartsWith("$Upgrade", StringComparison.OrdinalIgnoreCase))
+                                upgradeContent |= added;
+                        }
+                        else if (!string.Equals(mark.text, FriendlyPageName(pageId),
+                            StringComparison.OrdinalIgnoreCase))
+                        {
+                            Add(parts, mark.text);
+                        }
+                    }
+
+                    // Some rules and region illustrations are image-backed
+                    // facts. Resolve them too, but never send a PNG filename as
+                    // though it were player-readable prose.
+                    if (!string.IsNullOrWhiteSpace(mark.imageName) &&
+                        mark.imageName.StartsWith("$", StringComparison.Ordinal))
+                    {
+                        string factId = mark.imageName.Substring(1);
+                        bool added = AddRulebookFact(parts, paper, facts, factId);
+                        if (pageId == "booth" &&
+                            factId.StartsWith("Upgrade", StringComparison.OrdinalIgnoreCase))
+                            upgradeContent |= added;
+                    }
+                }
+            }
+
+            AddStaticRulebookContent(parts, pageId);
+            if (pageId == "booth" && !upgradeContent)
+                Add(parts, "No upgrades installed");
+
+            return string.Join("\n\n", parts);
+        }
+
+        internal static string FriendlyPageName(string pageId)
+        {
+            switch (pageId)
+            {
+                case "home": return "Home";
+                case "basic": return "Basic rules";
+                case "map": return "Regional map";
+                case "region-ob": return "Obristan";
+                case "region-an": return "Antegria";
+                case "region-re": return "Republia";
+                case "region-un": return "United Federation";
+                case "region-im": return "Impor";
+                case "region-ko": return "Kolechia";
+                case "region-ar": return "Arstotzka";
+                case "booth": return "Booth Info";
+                case "docs": return "Documents";
+                case "idcard": return "Id Card";
+                case "entrypermit": return "Entry Permit";
+                case "idsupplement": return "Id Supplement";
+                case "accesspermit": return "Access Permit";
+                case "workpermit": return "Work Pass";
+                case "diplomaticauth": return "Diplomatic Auth.";
+                case "asylumgrant": return "Grant of Asylum";
+                case "vaccinecert": return "Vaccine Cert.";
+                case "confiscation": return "Confiscation";
+                case "last": return "Last page";
+                default: return pageId;
+            }
+        }
+
+        private static bool AddRulebookFact(List<string> parts,
+            Game::play.day.booth.Paper paper, Game::data.FactSet facts, string factId)
+        {
+            string text;
+            try
+            {
+                // Paper's remapper turns Rule0/Rule1/... into the rules active
+                // for this day. Passing the '$' would bypass that remapping.
+                string remapped = paper.getRemappedFactId(factId);
+                var value = facts?.getValue("Rules/" + remapped);
+                text = value?.localizedText;
+                if (string.IsNullOrWhiteSpace(text))
+                    text = value?.text;
+            }
+            catch (Exception ex)
+            {
+                Plugin.Log.LogWarning($"Rulebook fact {factId} could not be read: {ex.Message}");
+                return false;
+            }
+
+            if (string.IsNullOrWhiteSpace(text))
+                return false;
+
+            if (text.IndexOf(".png", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                text.StartsWith("BLANK:", StringComparison.OrdinalIgnoreCase))
+                return AddRulebookImageLabel(parts, factId);
+
+            if (factId.EndsWith("IssuingCities", StringComparison.OrdinalIgnoreCase))
+                Add(parts, "Issuing cities:");
+            else if (factId.EndsWith("Districts", StringComparison.OrdinalIgnoreCase))
+                Add(parts, "Districts:");
+
+            Add(parts, text);
+            return true;
+        }
+
+        private static bool AddRulebookImageLabel(List<string> parts, string factId)
+        {
+            switch (factId)
+            {
+                case "IssuingCity":
+                    Add(parts, "Passport ISS. field must be valid");
+                    return true;
+                case "SealRequired":
+                    Add(parts, "Document must have a seal");
+                    return true;
+                case "DiploAccess":
+                    Add(parts, "Authorization must grant access to Arstotzka");
+                    return true;
+                case "SealsMoa":
+                    Add(parts, "Valid Ministry of Admission seals");
+                    return true;
+                case "SealsMol":
+                    Add(parts, "Valid Ministry of Labor seals");
+                    return true;
+            }
+
+            if (factId.StartsWith("DiploSeals", StringComparison.OrdinalIgnoreCase))
+            {
+                Add(parts, "Diplomatic seals");
+                return true;
+            }
+            if (factId.EndsWith("-Passport0", StringComparison.OrdinalIgnoreCase))
+            {
+                Add(parts, "Passport");
+                return true;
+            }
+
+            string upgrade = null;
+            switch (factId)
+            {
+                case "Upgrade0": upgrade = "Toggle inspect (Space)"; break;
+                case "Upgrade1": upgrade = "Toggle stamp bar (Tab)"; break;
+                case "Upgrade2": upgrade = "Rulebook shortcuts"; break;
+                case "Upgrade3": upgrade = "Quick inspect (double-click)"; break;
+                case "Upgrade4": upgrade = "Multitouch"; break;
+            }
+            if (upgrade != null)
+            {
+                Add(parts, upgrade);
+                return true;
+            }
+            return false;
+        }
+
+        private static void AddStaticRulebookContent(List<string> parts, string pageId)
+        {
+            switch (pageId)
+            {
+                case "map":
+                    Add(parts, "Choose a region to read its passport, issuing-city, and seal information.");
+                    break;
+                case "booth":
+                    Add(parts, "Inspector's booth");
+                    Add(parts, "Shutter\nCounter\nRule book\nAudio transcript\nBulletin\nTime & Date");
+                    Add(parts, "Upgrades");
+                    break;
+                case "docs":
+                    Add(parts, "Officially recognized documents");
+                    break;
+                case "idcard":
+                    Add(parts, "Arstotzkan ID card\nIssued to all Arstotzkan citizens");
+                    break;
+                case "entrypermit":
+                    Add(parts, "Entry permit\nValid seals");
+                    break;
+                case "idsupplement":
+                    Add(parts, "Identity supplement\nIssued to all qualified foreigners\nFor verification of foreigner's physical appearance\nVerify thumbprint only when fingerprint record is available\nThis is a short-issue document - verify expiration carefully");
+                    break;
+                case "accesspermit":
+                    Add(parts, "Access permit\nValid seals\nThis document replaces entry permit and identity supplement");
+                    break;
+                case "workpermit":
+                    Add(parts, "Work pass\nIssued to all qualified foreign labor\nValid seals");
+                    break;
+                case "diplomaticauth":
+                    Add(parts, "Diplomatic authorization\nValidate seal with country page");
+                    break;
+                case "asylumgrant":
+                    Add(parts, "Grant of asylum\nValid seals\nAlways verify fingerprints");
+                    break;
+                case "vaccinecert":
+                    Add(parts, "Vaccine certificate\nPolio vaccination required for all entrants\nNo exceptions");
+                    break;
+                case "confiscation":
+                    Add(parts, "Passport confiscation\nDrop passport in confiscation drawer\nPassport must be confiscated before detaining");
+                    break;
+                case "last":
+                    Add(parts, "Glory to Arstotzka.\nRules & Regulations for Inspectors\n1982-1983 Edition\nDo not distribute under severe penalty");
+                    break;
+            }
+        }
+
+        private static void AddImagePageText(List<string> parts, Game::data.Page page)
+        {
+            // These two pages are PNGs, so their prose cannot be read from marks.
+            switch (page.id)
+            {
+                case "correlatetut":
+                    Add(parts, "Highlight two pieces of discrepant information from INSPECT mode to enable interrogation.");
+                    break;
+                case "boothtut":
+                    Add(parts, "Arstotzkan Ministry of Admission\nInspector's Booth\nShutter\nCounter\nRule Book\nAudio Transcript\nBulletin Storage\nTime & Date");
+                    break;
+                case "news":
+                    Add(parts, "NEWS");
+                    break;
+            }
+        }
+
+        private static int PlaceholderIndex(string text, string prefix)
+        {
+            if (!text.StartsWith(prefix, StringComparison.Ordinal))
+                return -1;
+            return int.TryParse(text.Substring(prefix.Length), out int index) ? index : -1;
+        }
+
+        private static void AddNewsName(List<string> parts, object value)
+        {
+            if (value is Il2CppObjectBase il2cppObject)
+            {
+                try
+                {
+                    var article = il2cppObject.Cast<Game::data.NewsArticle>();
+                    Add(parts, string.IsNullOrWhiteSpace(article.title) ? article.sub : article.title);
+                    return;
+                }
+                catch (Exception)
+                {
+                    // Fall through for a plain string value.
+                }
+            }
+            AddValue(parts, value);
+        }
+
+        private static void AddValue(List<string> parts, object value)
+        {
+            if (value == null)
+                return;
+
+            if (!(value is Il2CppObjectBase il2cppObject))
+            {
+                Add(parts, value.ToString());
+                return;
+            }
+
+            try
+            {
+                var article = il2cppObject.Cast<Game::data.NewsArticle>();
+                Add(parts, article.title);
+                Add(parts, article.sub);
+                Add(parts, article.get_textForBulletin());
+                return;
+            }
+            catch (Exception)
+            {
+                // Plain bulletin strings do not cast to NewsArticle.
+            }
+
+            try
+            {
+                var text = new Il2CppSystem.String(il2cppObject.Pointer);
+                string managedText = text;
+                managedText = managedText.Replace("[PAGESNOTE]", string.Empty);
+                Add(parts, managedText);
+            }
+            catch (Exception ex)
+            {
+                Plugin.Log.LogWarning($"Neuro context: could not read newspaper entry: {ex.Message}");
+                Add(parts, value.ToString());
+            }
+        }
+
+        private static void Add(List<string> parts, string text)
+        {
+            if (string.IsNullOrWhiteSpace(text))
+                return;
+
+            text = text.Trim();
+            if (!parts.Contains(text))
+                parts.Add(text);
+        }
+
+        private static void Send(string category, string text, bool includeCategory = true)
+        {
+            if (string.IsNullOrWhiteSpace(text))
+                return;
+
+            Plugin.Log.LogInfo(includeCategory
+                ? $"Neuro context ({category}): {text}"
+                : $"Neuro context: {text}");
+
+            var connection = WebsocketConnection.Instance;
+            if (connection == null)
+            {
+                Plugin.Log.LogError("Neuro context could not be queued: websocket connection is unavailable.");
+                return;
+            }
+
+            Context.Send(includeCategory ? $"{category}:\n{text}" : text);
+            Plugin.Log.LogInfo($"Neuro context queued; pending messages: {connection.messageQueue.Count}.");
+        }
+    }
+}

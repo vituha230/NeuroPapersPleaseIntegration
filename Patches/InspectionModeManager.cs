@@ -1,0 +1,905 @@
+extern alias Game;
+
+using System;
+using System.Collections;
+using System.Collections.Generic;
+using HarmonyLib;
+using Il2CppInterop.Runtime.InteropTypes;
+using NeuroSdk.Actions;
+using NeuroSdk.Json;
+using NeuroSdk.Messages.Outgoing;
+using NeuroSdk.Websocket;
+using UnityEngine;
+
+namespace PapersPleaseIntegration.Patches
+{
+    internal sealed class InspectionItem
+    {
+        public InspectionItem(Game::play.day.booth.Inspectable inspectable,
+            string key, string name)
+        {
+            Inspectable = inspectable;
+            Key = key;
+            Name = name;
+        }
+
+        public Game::play.day.booth.Inspectable Inspectable { get; }
+        public string Key { get; }
+        public string Name { get; }
+    }
+
+    internal sealed class InspectionChoiceAction : NeuroAction
+    {
+        private readonly InspectionItem item;
+
+        public InspectionChoiceAction(InspectionItem item)
+        {
+            this.item = item;
+        }
+
+        public override string Name => item.Name;
+        protected override string Description => "Compare " + item.Name;
+        protected override JsonSchema Schema => null;
+
+        protected override ExecutionResult Validate(ActionJData actionData)
+        {
+            return InspectionModeManager.CanChoose(item)
+                ? ExecutionResult.Success("Processing...")
+                : ExecutionResult.Failure("This inspection choice is no longer available.");
+        }
+
+        protected override void Execute()
+        {
+            InspectionModeManager.Choose(item);
+        }
+    }
+
+    internal sealed class InspectionDecisionAction : NeuroAction
+    {
+        private readonly string decision;
+
+        public InspectionDecisionAction(string decision)
+        {
+            this.decision = decision;
+        }
+
+        public override string Name => decision;
+        protected override string Description => decision == "Interrogate"
+            ? "Ask the traveller for an explanation."
+            : "Exit inspection mode without interrogating.";
+        protected override JsonSchema Schema => null;
+
+        protected override ExecutionResult Validate(ActionJData actionData)
+        {
+            return InspectionModeManager.CanDecide(decision)
+                ? ExecutionResult.Success("Processing...")
+                : ExecutionResult.Failure("This inspection decision is no longer available.");
+        }
+
+        protected override void Execute()
+        {
+            InspectionModeManager.Decide(decision);
+        }
+    }
+
+    internal sealed class InspectionComparison
+    {
+        public InspectionComparison(string text, bool discrepancy)
+        {
+            Text = text;
+            Discrepancy = discrepancy;
+        }
+
+        public string Text { get; }
+        public bool Discrepancy { get; }
+    }
+
+    internal sealed class InspectionModeAction : NeuroAction
+    {
+        private readonly Game::play.day.booth.Booth booth;
+
+        public InspectionModeAction(Game::play.day.booth.Booth booth)
+        {
+            this.booth = booth;
+        }
+
+        public override string Name => "Inspection mode";
+        protected override string Description =>
+            "Enter inspection mode... to compare two pieces of information.";
+        protected override JsonSchema Schema => null;
+
+        protected override ExecutionResult Validate(ActionJData actionData)
+        {
+            return InspectionModeManager.CanStart(booth)
+                ? ExecutionResult.Success("Processing...")
+                : ExecutionResult.Failure("Inspection mode is not currently available.");
+        }
+
+        protected override void Execute()
+        {
+            InspectionModeManager.Start(booth);
+        }
+    }
+
+    internal static class InspectionModeManager
+    {
+        private static ActionWindow currentWindow;
+        private static InspectionModeAction registeredAction;
+        private static int registeredDayId = -1;
+        private static IntPtr registeredBoothPointer = IntPtr.Zero;
+        private static bool startBusy;
+        private static GameObject windowHost;
+        private static Game::play.day.booth.Booth activeBooth;
+        private static Game::play.day.booth.InspectUi activeUi;
+        private static bool sessionActive;
+        private static bool choiceBusy;
+        private static bool decisionActive;
+        private static bool decisionBusy;
+        private static int choiceGeneration;
+        private static InspectionItem firstItem;
+        private static InspectionItem secondItem;
+        private static string comparisonText;
+        private static readonly List<InspectionItem> sessionItems = new();
+        private static readonly List<InspectionItem> currentItems = new();
+
+        [HarmonyPatch(typeof(Game::play.day.booth.Booth), "update")]
+        [HarmonyPostfix]
+        private static void TrackInspectionAction(Game::play.day.booth.Booth __instance)
+        {
+            TrackAction(__instance);
+        }
+
+        [HarmonyPatch(typeof(Game::play.day.booth.Booth), "inspectUi_onOpen")]
+        [HarmonyPostfix]
+        private static void TrackInspectOpen(Game::play.day.booth.Booth __instance)
+        {
+            Begin(__instance);
+        }
+
+        [HarmonyPatch(typeof(Game::play.day.booth.InspectUi), "set_open")]
+        [HarmonyPostfix]
+        private static void TrackInspectOpenChanged(
+            Game::play.day.booth.InspectUi __instance, bool __0)
+        {
+            if (__0)
+            {
+                Begin(__instance.booth);
+                return;
+            }
+
+            if (sessionActive && activeUi != null &&
+                activeUi.Pointer == __instance.Pointer)
+                EndSession();
+        }
+
+        private static void Begin(Game::play.day.booth.Booth booth)
+        {
+            if (sessionActive || booth?.inspectUi == null ||
+                ActionSuspension.IsSuspended)
+                return;
+
+            activeBooth = booth;
+            activeUi = booth.inspectUi;
+            firstItem = null;
+            secondItem = null;
+            comparisonText = null;
+            decisionActive = false;
+            decisionBusy = false;
+            sessionItems.Clear();
+            currentItems.Clear();
+            sessionActive = true;
+            choiceBusy = false;
+            int generation = ++choiceGeneration;
+
+            EnsureCoroutineHost();
+            MainThreadUtil.Instance.StartCoroutine(BeginAfterOpen(generation));
+            Plugin.Log.LogInfo("Inspection mode opened; preparing item choices.");
+        }
+
+        private static void TrackAction(Game::play.day.booth.Booth booth)
+        {
+            try
+            {
+                if (ActionSuspension.IsSuspended || sessionActive || startBusy ||
+                    booth?.day == null || booth.papers?.length <= 0 ||
+                    booth.introRevealTextEnt?.visible != false ||
+                    GiveBackActionManager.IsAwaitingNextTraveler ||
+                    !CanOpenNativeButton(booth))
+                {
+                    UnregisterAction();
+                    return;
+                }
+
+                if (registeredAction != null && registeredDayId == booth.day.id &&
+                    registeredBoothPointer == booth.Pointer)
+                    return;
+
+                UnregisterAction();
+                if (WebsocketConnection.Instance == null)
+                    return;
+
+                registeredAction = new InspectionModeAction(booth);
+                NeuroActionHandler.RegisterActions(registeredAction);
+                registeredDayId = booth.day.id;
+                registeredBoothPointer = booth.Pointer;
+                Plugin.Log.LogInfo($"Registered player action '{registeredAction.Name}'.");
+            }
+            catch (Exception ex)
+            {
+                Plugin.Log.LogWarning($"Inspection mode action registration failed: {ex.Message}");
+                UnregisterAction();
+            }
+        }
+
+        internal static bool CanStart(Game::play.day.booth.Booth booth)
+        {
+            return !sessionActive && !startBusy && !ActionSuspension.IsSuspended &&
+                booth?.day != null && !GiveBackActionManager.IsAwaitingNextTraveler &&
+                CanOpenNativeButton(booth) && WebsocketConnection.Instance != null;
+        }
+
+        private static bool CanOpenNativeButton(Game::play.day.booth.Booth booth)
+        {
+            try
+            {
+                var ui = booth?.inspectUi;
+                return ui != null && !ui.disabled && !ui.get_open() &&
+                    ui.getOpenButtonHitRect() != null &&
+                    ui.autoGetOpenButtonCenter() != null;
+            }
+            catch (Exception)
+            {
+                return false;
+            }
+        }
+
+        internal static void Start(Game::play.day.booth.Booth booth)
+        {
+            if (!CanStart(booth))
+                return;
+
+            startBusy = true;
+            UnregisterAction();
+            EnsureCoroutineHost();
+            MainThreadUtil.Instance.StartCoroutine(PressOpenButton(booth));
+        }
+
+        private static IEnumerator PressOpenButton(Game::play.day.booth.Booth booth)
+        {
+            // Let the action result and native booth update settle before
+            // sending the synthetic pointer through the real button handler.
+            yield return null;
+            bool clicked = false;
+            try
+            {
+                var ui = booth?.inspectUi;
+                if (sessionActive || ActionSuspension.IsSuspended ||
+                    !CanOpenNativeButton(booth))
+                {
+                    Plugin.Log.LogWarning("Inspection mode action: the native inspect button is no longer available.");
+                }
+                else
+                {
+                    ClickInspectOpenButton(ui);
+                    clicked = true;
+                    Plugin.Log.LogInfo("Inspection mode action: clicked the native bottom-right inspect button.");
+                }
+            }
+            catch (Exception ex)
+            {
+                Plugin.Log.LogWarning($"Inspection mode button click failed: {ex}");
+            }
+            finally
+            {
+                startBusy = false;
+            }
+
+            if (clicked && !sessionActive && booth?.inspectUi != null &&
+                !booth.inspectUi.get_open())
+                NeuroContext.Support("Inspection mode could not be opened.");
+        }
+
+        private static void ClickInspectOpenButton(Game::play.day.booth.InspectUi ui)
+        {
+            var input = new Game::app.ent.Input(ui.getOpenButtonHitRect());
+            var pointer = input.getMainPointer();
+            var click = ui.autoGetOpenButtonCenter();
+            if (pointer == null || click == null)
+                throw new InvalidOperationException("Inspection pointer or button position is unavailable.");
+
+            bool oldDown = pointer.down;
+            bool oldJustDown = pointer.justDown;
+            bool oldJustUp = pointer.justUp;
+            var oldWorld = pointer.worldPos;
+            var oldPreWorld = pointer.preWorldPos;
+            var oldJustDownWorld = pointer.justDownWorldPos;
+            var oldCapturing = pointer.capturingEnt;
+            try
+            {
+                pointer.down = true;
+                pointer.justDown = true;
+                pointer.justUp = false;
+                pointer.worldPos = click;
+                pointer.preWorldPos = click;
+                pointer.justDownWorldPos = click;
+                ui.react(input);
+
+                pointer.preWorldPos = pointer.worldPos;
+                pointer.down = false;
+                pointer.justDown = false;
+                pointer.justUp = true;
+                ui.react(input);
+            }
+            finally
+            {
+                pointer.down = oldDown;
+                pointer.justDown = oldJustDown;
+                pointer.justUp = oldJustUp;
+                pointer.worldPos = oldWorld;
+                pointer.preWorldPos = oldPreWorld;
+                pointer.justDownWorldPos = oldJustDownWorld;
+                pointer.capturingEnt = oldCapturing;
+            }
+        }
+
+        private static void UnregisterAction()
+        {
+            if (registeredAction != null && WebsocketConnection.Instance != null)
+                NeuroActionHandler.UnregisterActions(registeredAction);
+            registeredAction = null;
+            registeredDayId = -1;
+            registeredBoothPointer = IntPtr.Zero;
+        }
+
+        public static void Suspend()
+        {
+            UnregisterAction();
+        }
+
+        private static IEnumerator BeginAfterOpen(int generation)
+        {
+            // Let the native inspect UI finish opening before enumerating items.
+            yield return null;
+            if (!IsCurrent(generation))
+                yield break;
+
+            sessionItems.AddRange(GetAvailableItems(activeBooth, activeUi));
+            if (sessionItems.Count < 2)
+            {
+                NeuroContext.Support("Inspection mode: at least two inspectable items are required.");
+                Finish();
+                yield break;
+            }
+
+            currentItems.Clear();
+            currentItems.AddRange(sessionItems);
+            CreateForce("Inspection mode: choose the first item to compare",
+                "Choose two pieces of information to compare.", false);
+        }
+
+        private static List<InspectionItem> GetAvailableItems(
+            Game::play.day.booth.Booth booth,
+            Game::play.day.booth.InspectUi ui)
+        {
+            var items = new List<InspectionItem>();
+            var keys = new HashSet<string>();
+            var names = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var inspectables = booth?.getAllVisibleInspectables(null);
+            if (inspectables == null)
+                return items;
+
+            for (int i = 0; i < inspectables.length; i++)
+            {
+                try
+                {
+                    var inspectable = ((Il2CppObjectBase)inspectables[i])
+                        .Cast<Game::play.day.booth.Inspectable>();
+                    if (inspectable == null || !inspectable.selectable ||
+                        string.IsNullOrWhiteSpace(inspectable.factPath))
+                        continue;
+
+                    string key = ItemKey(inspectable);
+                    if (!keys.Add(key))
+                        continue;
+
+                    string baseName = FriendlyItemName(inspectable.factPath);
+                    string name = baseName;
+                    int suffix = 2;
+                    while (!names.Add(name))
+                        name = $"{baseName} ({suffix++})";
+
+                    items.Add(new InspectionItem(inspectable, key, name));
+                }
+                catch (Exception ex)
+                {
+                    Plugin.Log.LogWarning($"Inspection item trace failed: {ex.Message}");
+                }
+            }
+
+            Plugin.Log.LogInfo($"Inspection mode found {items.Count} selectable items; uiOpen={ui?.get_open()}.");
+            return items;
+        }
+
+        private static string ItemKey(Game::play.day.booth.Inspectable item)
+        {
+            var rect = item.rectInBooth;
+            return $"{item.factPath}|{rect?.x},{rect?.y},{rect?.w},{rect?.h}";
+        }
+
+        private static string FriendlyItemName(string factPath)
+        {
+            string[] parts = factPath.Split('/');
+            string area = parts.Length > 0 ? parts[0] : factPath;
+            string field = parts.Length > 1 ? parts[parts.Length - 1] : factPath;
+            string friendlyField;
+            switch (field)
+            {
+                case "ExpirationDate": friendlyField = "expiration date"; break;
+                case "BirthDate": friendlyField = "date of birth"; break;
+                case "IssuingCity": friendlyField = "issuing city"; break;
+                case "IdNumber": friendlyField = "ID number"; break;
+                default: friendlyField = field; break;
+            }
+
+            return $"{area} / {friendlyField}";
+        }
+
+        private static void CreateForce(string message, string state, bool second)
+        {
+            if (!sessionActive || activeUi == null)
+                return;
+            if (currentWindow != null &&
+                currentWindow.CurrentState != ActionWindow.State.Ended)
+                return;
+
+            try
+            {
+                ActionSuspension.Suspend();
+                if (windowHost == null)
+                {
+                    windowHost = new GameObject("InspectionForceHost")
+                    {
+                        hideFlags = HideFlags.HideAndDontSave
+                    };
+                }
+
+                currentWindow = ActionWindow.Create(windowHost);
+                foreach (InspectionItem item in currentItems)
+                    currentWindow.AddAction(new InspectionChoiceAction(item));
+
+                currentWindow.SetForce(() => false, message, state, true,
+                    ActionsForce.Priority.High);
+                currentWindow.Register();
+                currentWindow.Force();
+                choiceBusy = false;
+                Plugin.Log.LogInfo($"Inspection force sent: {message}; choices={currentItems.Count}; second={second}.");
+            }
+            catch (Exception ex)
+            {
+                Plugin.Log.LogWarning($"Could not create inspection force: {ex}");
+                EndSession();
+            }
+        }
+
+        internal static bool CanChoose(InspectionItem item)
+        {
+            if (!sessionActive || choiceBusy || decisionActive ||
+                item?.Inspectable == null || activeUi == null ||
+                !item.Inspectable.selectable)
+                return false;
+
+            bool available = currentItems.Exists(x => x.Key == item.Key);
+            return available && (firstItem == null || firstItem.Key != item.Key);
+        }
+
+        internal static void Choose(InspectionItem item)
+        {
+            if (!CanChoose(item))
+                return;
+
+            choiceBusy = true;
+            int generation = ++choiceGeneration;
+            if (firstItem == null)
+            {
+                firstItem = item;
+                Select(item);
+                EnsureCoroutineHost();
+                MainThreadUtil.Instance.StartCoroutine(AfterFirst(generation));
+            }
+            else
+            {
+                secondItem = item;
+                Select(item);
+                EnsureCoroutineHost();
+                MainThreadUtil.Instance.StartCoroutine(AfterSecond(generation));
+            }
+        }
+
+        private static void Select(InspectionItem item)
+        {
+            activeUi.selectInspectable(item.Inspectable);
+            Plugin.Log.LogInfo($"Inspection selected: {item.Name}; path={item.Inspectable.factPath}; selected={activeUi.selectedInspectables?.length}.");
+        }
+
+        private static IEnumerator AfterFirst(int generation)
+        {
+            yield return new WaitForSecondsRealtime(0.5f);
+            if (!IsCurrent(generation) || firstItem == null)
+                yield break;
+
+            currentItems.Clear();
+            foreach (InspectionItem item in sessionItems)
+            {
+                if (item.Key != firstItem.Key)
+                    currentItems.Add(item);
+            }
+
+            if (currentItems.Count == 0)
+            {
+                NeuroContext.Support("Inspection result: no second item is available.");
+                Finish();
+                yield break;
+            }
+
+            CreateForce("Inspection mode: choose the second item to compare",
+                $"First item: {firstItem.Name}\nChoose the second item to compare.", true);
+        }
+
+        private static IEnumerator AfterSecond(int generation)
+        {
+            yield return new WaitForSecondsRealtime(0.5f);
+            if (!IsCurrent(generation))
+                yield break;
+
+            // Native selection is synchronous in normal play, but allow a
+            // frame or two for the selected array/overlay to catch up.
+            for (int attempt = 0; attempt < 5 &&
+                (activeUi.selectedInspectables == null ||
+                 activeUi.selectedInspectables.length < 2); attempt++)
+                yield return null;
+
+            // The successful second choice ends its action window before the
+            // decision force is created. Wait for that response if necessary.
+            for (int attempt = 0; attempt < 10 && currentWindow != null &&
+                currentWindow.CurrentState != ActionWindow.State.Ended; attempt++)
+                yield return null;
+            if (!IsCurrent(generation))
+                yield break;
+
+            var comparison = GetComparisonResult();
+            comparisonText = comparison.Text;
+            NeuroContext.Support("Inspection result: " + comparison.Text);
+
+            if (comparison.Discrepancy)
+            {
+                // A discrepancy leaves the native comparison and its
+                // INTERROGATE button open, and asks what the player wants to do.
+                CreateDecisionForce(comparison.Text);
+                yield break;
+            }
+
+            // Keep the native comparison visible briefly so the result can be
+            // read before inspection mode closes.
+            yield return new WaitForSecondsRealtime(1.0f);
+            if (!IsCurrent(generation))
+                yield break;
+            Finish();
+        }
+
+        private static InspectionComparison GetComparisonResult()
+        {
+            try
+            {
+                activeUi.revalidateSelectedInspectables();
+                activeUi.updateOverlay();
+
+                var relationship = activeUi.getSelectedInspectableFactRelationship();
+                bool disagrees = relationship == Game::data.FactRelationship.DISAGREE;
+                string discrepancy = activeUi.diagram?.get_discrepancyText();
+                if (!string.IsNullOrWhiteSpace(discrepancy))
+                    return new InspectionComparison(discrepancy, true);
+
+                string discrepancyField = activeUi.diagram?.discrepancyTextField?.text;
+                if (!string.IsNullOrWhiteSpace(discrepancyField))
+                    return new InspectionComparison(discrepancyField, true);
+
+                string expirationResult = GetExpirationResult();
+                if (disagrees)
+                {
+                    if (expirationResult != null &&
+                        expirationResult.IndexOf("has expired",
+                            StringComparison.OrdinalIgnoreCase) >= 0)
+                        return new InspectionComparison(expirationResult, true);
+                    return new InspectionComparison(
+                        "The selected information does not match.", true);
+                }
+
+                if (expirationResult != null)
+                {
+                    bool expired = expirationResult.IndexOf("has expired",
+                        StringComparison.OrdinalIgnoreCase) >= 0;
+                    return new InspectionComparison(expirationResult, expired);
+                }
+
+                if (relationship == null ||
+                    relationship == Game::data.FactRelationship.NONE)
+                    return new InspectionComparison(
+                        "No comparison result is available.", false);
+                return new InspectionComparison(
+                    "The selected information matches.", false);
+            }
+            catch (Exception ex)
+            {
+                Plugin.Log.LogWarning($"Inspection result failed: {ex.Message}");
+                return new InspectionComparison(
+                    "The comparison result could not be determined.", false);
+            }
+        }
+
+        private static void CreateDecisionForce(string result)
+        {
+            if (!sessionActive || activeUi == null || firstItem == null ||
+                secondItem == null || decisionActive)
+                return;
+            if (currentWindow != null &&
+                currentWindow.CurrentState != ActionWindow.State.Ended)
+            {
+                EnsureCoroutineHost();
+                MainThreadUtil.Instance.StartCoroutine(
+                    RetryDecisionForce(choiceGeneration, result));
+                return;
+            }
+
+            try
+            {
+                ActionSuspension.Suspend();
+                if (windowHost == null)
+                {
+                    windowHost = new GameObject("InspectionForceHost")
+                    {
+                        hideFlags = HideFlags.HideAndDontSave
+                    };
+                }
+
+                decisionActive = true;
+                decisionBusy = false;
+                choiceBusy = true;
+                currentWindow = ActionWindow.Create(windowHost);
+                currentWindow.AddAction(new InspectionDecisionAction("Interrogate"));
+                currentWindow.AddAction(new InspectionDecisionAction("Do nothing"));
+                string message = $"Discrepancy detected when you compared {firstItem.Name} and {secondItem.Name}. What will you do?";
+                currentWindow.SetForce(() => false, message, result, true,
+                    ActionsForce.Priority.High);
+                currentWindow.Register();
+                currentWindow.Force();
+                Plugin.Log.LogInfo($"Inspection discrepancy force sent: {message}");
+            }
+            catch (Exception ex)
+            {
+                Plugin.Log.LogWarning($"Could not create inspection decision force: {ex}");
+                Finish();
+            }
+        }
+
+        private static IEnumerator RetryDecisionForce(int generation, string result)
+        {
+            yield return new WaitForSecondsRealtime(0.1f);
+            if (IsCurrent(generation))
+                CreateDecisionForce(result);
+        }
+
+        internal static bool CanDecide(string decision)
+        {
+            if (!sessionActive || !decisionActive || decisionBusy || activeUi == null)
+                return false;
+            if (decision == "Do nothing")
+                return true;
+            if (decision != "Interrogate")
+                return false;
+
+            try
+            {
+                return activeUi.get_isInterrogateButtonVisible() &&
+                    activeUi.interrogateButton != null &&
+                    activeUi.interrogateButton.enabled;
+            }
+            catch (Exception)
+            {
+                return false;
+            }
+        }
+
+        internal static void Decide(string decision)
+        {
+            if (!CanDecide(decision))
+                return;
+
+            decisionBusy = true;
+            int generation = ++choiceGeneration;
+            EnsureCoroutineHost();
+            if (decision == "Do nothing")
+                MainThreadUtil.Instance.StartCoroutine(DoNothingAfterChoice(generation));
+            else
+                MainThreadUtil.Instance.StartCoroutine(InterrogateAfterChoice(generation));
+        }
+
+        private static IEnumerator DoNothingAfterChoice(int generation)
+        {
+            // Let ActionWindowResponse finish the successful choice first.
+            yield return new WaitForSecondsRealtime(0.1f);
+            if (IsCurrent(generation))
+                Finish();
+        }
+
+        private static IEnumerator InterrogateAfterChoice(int generation)
+        {
+            yield return new WaitForSecondsRealtime(0.5f);
+            if (!IsCurrent(generation))
+                yield break;
+
+            try
+            {
+                var ui = activeUi;
+                var button = ui.interrogateButton;
+                if (button == null || !ui.get_isInterrogateButtonVisible())
+                {
+                    Plugin.Log.LogWarning("Inspection interrogation button is no longer visible.");
+                    decisionActive = false;
+                    decisionBusy = false;
+                    CreateDecisionForce(comparisonText);
+                    yield break;
+                }
+
+                // Drive the actual native INTERROGATE button so its click
+                // side effects and traveller-explanation callback both run.
+                ClickInterrogateButton(button);
+                Plugin.Log.LogInfo("Inspection interrogation invoked through the native INTERROGATE button.");
+
+                // Do not close the native UI from the mod. If the native
+                // callback did not close it, end only our forced session.
+                if (IsCurrent(generation))
+                    EndSession();
+            }
+            catch (Exception ex)
+            {
+                Plugin.Log.LogWarning($"Inspection interrogation failed: {ex}");
+                decisionActive = false;
+                decisionBusy = false;
+                CreateDecisionForce(comparisonText);
+            }
+        }
+
+        private static void ClickInterrogateButton(
+            Game::play.day.booth.InterrogateButton button)
+        {
+            var rect = button.worldRect();
+            if (rect == null)
+                throw new InvalidOperationException("INTERROGATE button rectangle is unavailable.");
+            var click = new Game::app.vis.PointData(
+                rect.x + rect.w / 2, rect.y + rect.h / 2);
+            var input = new Game::app.ent.Input(rect);
+            var pointer = input.getMainPointer();
+            if (pointer == null)
+                throw new InvalidOperationException("INTERROGATE button pointer is unavailable.");
+
+            bool oldDown = pointer.down;
+            bool oldJustDown = pointer.justDown;
+            bool oldJustUp = pointer.justUp;
+            var oldWorld = pointer.worldPos;
+            var oldPreWorld = pointer.preWorldPos;
+            var oldJustDownWorld = pointer.justDownWorldPos;
+            var oldCapturing = pointer.capturingEnt;
+            try
+            {
+                pointer.down = true;
+                pointer.justDown = true;
+                pointer.justUp = false;
+                pointer.worldPos = click;
+                pointer.preWorldPos = click;
+                pointer.justDownWorldPos = click;
+                button.react(input);
+
+                pointer.preWorldPos = pointer.worldPos;
+                pointer.down = false;
+                pointer.justDown = false;
+                pointer.justUp = true;
+                button.react(input);
+            }
+            finally
+            {
+                pointer.down = oldDown;
+                pointer.justDown = oldJustDown;
+                pointer.justUp = oldJustUp;
+                pointer.worldPos = oldWorld;
+                pointer.preWorldPos = oldPreWorld;
+                pointer.justDownWorldPos = oldJustDownWorld;
+                pointer.capturingEnt = oldCapturing;
+            }
+        }
+
+        private static string GetExpirationResult()
+        {
+            var paths = activeUi.getSelectedInspectableFactPaths();
+            if (paths == null)
+                return null;
+
+            string expirationPath = null;
+            string clockPath = null;
+            for (int i = 0; i < paths.length; i++)
+            {
+                string path = paths[i]?.ToString();
+                if (path == null)
+                    continue;
+                if (path.IndexOf("ExpirationDate", StringComparison.OrdinalIgnoreCase) >= 0)
+                    expirationPath = path;
+                if (path.IndexOf("Clock", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                    path.IndexOf("NowDate", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                    path.IndexOf("Time", StringComparison.OrdinalIgnoreCase) >= 0)
+                    clockPath = path;
+            }
+
+            if (expirationPath == null || clockPath == null)
+                return null;
+
+            var facts = activeBooth.engine?.env?.facts ?? activeBooth.get_boothEnv()?.facts;
+            double expirationDate = facts?.getValue(expirationPath)?.date ?? double.NaN;
+            double nowDate = activeBooth.get_boothEnv()?.get_nowDate() ?? double.NaN;
+            if (double.IsNaN(expirationDate) || double.IsNaN(nowDate) ||
+                expirationDate <= 0 || nowDate <= 0)
+                return null;
+
+            return expirationDate < nowDate
+                ? "The passport expiration date has expired."
+                : "The passport expiration date has not expired.";
+        }
+
+        private static bool IsCurrent(int generation)
+        {
+            return sessionActive && generation == choiceGeneration;
+        }
+
+        private static void Finish()
+        {
+            var ui = activeUi;
+            EndSession();
+            if (ui != null)
+                ui.set_open(false);
+        }
+
+        private static void EndSession()
+        {
+            if (!sessionActive && currentWindow == null)
+                return;
+
+            sessionActive = false;
+            choiceBusy = false;
+            choiceGeneration++;
+            firstItem = null;
+            secondItem = null;
+            comparisonText = null;
+            decisionActive = false;
+            decisionBusy = false;
+            sessionItems.Clear();
+            currentItems.Clear();
+            EndCurrentWindow();
+            activeBooth = null;
+            activeUi = null;
+            ActionSuspension.Resume();
+            Plugin.Log.LogInfo("Inspection mode session ended.");
+        }
+
+        private static void EndCurrentWindow()
+        {
+            if (currentWindow != null &&
+                currentWindow.CurrentState != ActionWindow.State.Ended)
+                currentWindow.End();
+            currentWindow = null;
+        }
+
+        private static void EnsureCoroutineHost()
+        {
+            if (MainThreadUtil.Instance == null)
+                MainThreadUtil.Setup();
+        }
+    }
+}

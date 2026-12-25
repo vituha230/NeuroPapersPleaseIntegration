@@ -1,0 +1,256 @@
+extern alias Game;
+
+using System;
+using System.Collections;
+using HarmonyLib;
+using Il2CppInterop.Runtime.InteropTypes;
+using UnityEngine;
+
+namespace PapersPleaseIntegration.Patches
+{
+    // Reads the five pages of the movable official bulletin when the desk becomes
+    // interactive. Page navigation uses Paper.onClick, just like a player click.
+    internal class DayStartSequencePatch
+    {
+        private static Game::play.day.booth.Paper activePaper;
+        private static int activeDayId = -1;
+        private static int lastSentPage = -1;
+        private static bool running;
+        private static bool completed;
+        private static int generation;
+        private static Game::play.day.border.Border activeBorder;
+
+        [HarmonyPatch(typeof(Game::play.day.booth.Booth), "update")]
+        [HarmonyPostfix]
+        private static void TrackBulletin(Game::play.day.booth.Booth __instance)
+        {
+            // The bulletin is not movable/readable until the intro overlay clears.
+            if (__instance.introRevealTextEnt?.visible != false ||
+                __instance.papers?.length <= 0 || __instance.day == null)
+                return;
+
+            var paper = FindBulletin(__instance);
+            if (paper == null)
+                return;
+
+            bool newPaper = activePaper == null || activePaper.Pointer != paper.Pointer ||
+                activeDayId != __instance.day.id;
+            if (newPaper)
+            {
+                activePaper = paper;
+                activeDayId = __instance.day.id;
+                lastSentPage = -1;
+                completed = false;
+                running = false;
+                generation++;
+                activeBorder = null;
+                StartDayActionManager.Reset();
+                Plugin.Log.LogInfo($"Bulletin sequence: found {paper.def?.id} on day {activeDayId}.");
+            }
+
+            SendPageIfChanged(__instance, paper);
+            TryRegisterAfterManualStorage(__instance);
+
+            if (Plugin.no_bulletin_check)
+            {
+                completed = true;
+                running = false;
+                return;
+            }
+
+            if (Plugin.no_inputs || completed || running)
+                return;
+
+            running = true;
+            int sequenceGeneration = ++generation;
+            EnsureCoroutineHost();
+            MainThreadUtil.Instance.StartCoroutine(
+                RunSequence(__instance, paper, sequenceGeneration));
+        }
+
+        [HarmonyPatch(typeof(Game::play.day.border.Border), "update")]
+        [HarmonyPostfix]
+        private static void TrackBorder(Game::play.day.border.Border __instance)
+        {
+            if (activePaper == null || __instance.booth?.day == null ||
+                __instance.booth.day.id != activeDayId)
+                return;
+
+            activeBorder = __instance;
+        }
+
+        private static void TryRegisterAfterManualStorage(Game::play.day.booth.Booth booth)
+        {
+            if (activePaper == null || activeBorder == null || booth.day == null ||
+                activePaper.deskItem == null)
+                return;
+
+            if (Plugin.no_bulletin_check)
+            {
+                StartDayActionManager.Register(booth, activeBorder);
+                return;
+            }
+
+            if (activePaper.deskItem.placement == Game::data.DeskItemPlacement.MOUNT &&
+                activePaper.getNextPageIndex() < 0)
+                StartDayActionManager.Register(booth, activeBorder);
+        }
+
+        private static Game::play.day.booth.Paper FindBulletin(Game::play.day.booth.Booth booth)
+        {
+            var node = booth.papers?.h;
+            for (int i = 0; node != null && i < 40; i++)
+            {
+                try
+                {
+                    var paper = ((Il2CppObjectBase)node.item).Cast<Game::play.day.booth.Paper>();
+                    if (paper.def?.id == "Bulletin")
+                        return paper;
+                }
+                catch (Exception)
+                {
+                    // A different desk-item type can be in the same list.
+                }
+                node = node.next;
+            }
+            return null;
+        }
+
+        private static void SendPageIfChanged(Game::play.day.booth.Booth booth,
+            Game::play.day.booth.Paper paper)
+        {
+            int page = paper.get_page();
+            if (lastSentPage == page)
+                return;
+
+            lastSentPage = page;
+            NeuroContext.BulletinPage(booth, paper);
+        }
+
+        private static IEnumerator RunSequence(Game::play.day.booth.Booth booth,
+            Game::play.day.booth.Paper paper, int sequenceGeneration)
+        {
+            if (Plugin.no_bulletin_check)
+            {
+                completed = true;
+                running = false;
+                StartDayActionManager.Register(booth, activeBorder);
+                yield break;
+            }
+
+            bool firstPage = true;
+            bool lastPage = false;
+
+            while (IsCurrent(paper, sequenceGeneration))
+            {
+                SendPageIfChanged(booth, paper);
+                int pageCount = paper.nav?.autoGetSequentialPageCount() ?? 0;
+                int pageNumber = (paper.autoGetSequentialPageIndex() + 1);
+                lastPage = (pageCount > 0 && pageNumber >= pageCount) || paper.getNextPageIndex() < 0;
+                if (lastPage)
+                    break;
+
+                if (Plugin.no_inputs)
+                {
+                    running = false;
+                    yield break;
+                }
+
+                // Give the player time to read each newly displayed page. The
+                // first page gets a shorter lead-in; subsequent pages get 3 sec.
+                float delay = firstPage ? 1f : 3f;
+                firstPage = false;
+                yield return new WaitForSecondsRealtime(SequenceDelay(delay));
+
+                if (!IsCurrent(paper, sequenceGeneration))
+                    yield break;
+                if (Plugin.no_inputs)
+                {
+                    running = false;
+                    yield break;
+                }
+
+                int nextPage = paper.getNextPageIndex();
+                var nextButton = GetNextButton(paper);
+                if (nextPage < 0 || nextButton == null)
+                {
+                    Plugin.Log.LogWarning("Bulletin sequence: no next-page control is available.");
+                    running = false;
+                    yield break;
+                }
+
+                paper.onClick(nextButton);
+                yield return new WaitForSecondsRealtime(0.5f);
+
+                if (!IsCurrent(paper, sequenceGeneration))
+                    yield break;
+                if (paper.get_page() != nextPage)
+                {
+                    Plugin.Log.LogWarning(
+                        $"Bulletin sequence: page did not advance ({paper.get_page()} != {nextPage}).");
+                    running = false;
+                    yield break;
+                }
+
+                SendPageIfChanged(booth, paper);
+            }
+
+            if (!IsCurrent(paper, sequenceGeneration))
+                yield break;
+
+            SendPageIfChanged(booth, paper);
+            yield return new WaitForSecondsRealtime(SequenceDelay(3f));
+
+            if (!IsCurrent(paper, sequenceGeneration))
+                yield break;
+            if (Plugin.no_inputs)
+            {
+                running = false;
+                yield break;
+            }
+
+            if (paper.deskItem?.get_hasDockPoint() == true)
+            {
+                paper.deskItem.returnToDock();
+                NeuroContext.Support("You put away the bulletin...");
+                Plugin.Log.LogInfo("Bulletin sequence: returned the bulletin to its desk storage dock.");
+            }
+            else
+            {
+                Plugin.Log.LogWarning("Bulletin sequence: bulletin has no desk storage dock.");
+            }
+
+            completed = true;
+            running = false;
+            StartDayActionManager.Register(booth, activeBorder);
+        }
+
+        private static Game::app.vis.Visual GetNextButton(Game::play.day.booth.Paper paper)
+        {
+            var visuals = paper.deskItem?.innerVisuals;
+            if (visuals == null || visuals.length == 0)
+                return null;
+
+            // The game puts the next-page button at the end of innerVisuals;
+            // its position/name changes as the number of page marks changes.
+            return ((Il2CppObjectBase)visuals[visuals.length - 1]).Cast<Game::app.vis.Visual>();
+        }
+
+        private static bool IsCurrent(Game::play.day.booth.Paper paper, int sequenceGeneration)
+        {
+            return sequenceGeneration == generation && activePaper != null &&
+                activePaper.Pointer == paper.Pointer;
+        }
+
+        private static float SequenceDelay(float normalDelay)
+        {
+            return Plugin.debug_mode ? 0.5f : normalDelay;
+        }
+
+        private static void EnsureCoroutineHost()
+        {
+            if (MainThreadUtil.Instance == null)
+                MainThreadUtil.Setup();
+        }
+    }
+}

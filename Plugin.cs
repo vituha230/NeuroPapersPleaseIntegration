@@ -1,0 +1,54 @@
+﻿using BepInEx;
+using BepInEx.Logging;
+using BepInEx.Unity.IL2CPP;
+using HarmonyLib;
+using NeuroSdk;
+
+
+namespace PapersPleaseIntegration;
+
+[BepInPlugin(MyPluginInfo.PLUGIN_GUID, MyPluginInfo.PLUGIN_NAME, MyPluginInfo.PLUGIN_VERSION)]
+public class Plugin : BasePlugin
+{
+    internal static new ManualLogSource Log;
+
+    // Development-only fast automatic startup. Set to false for normal pacing.
+    public static bool debug_mode = true;
+
+    // Inspection mode: send context without automatic button input.
+    // Set to false to restore the automatic game-start sequence.
+    public static bool no_inputs = false;
+
+    // Development flag: skip automatic bulletin page inspection and expose
+    // Start day as soon as the bulletin and megaphone are available.
+    public static bool no_bulletin_check = false;
+
+    public override void Load()
+    {
+        // Plugin startup logic
+        Log = base.Log;
+        no_bulletin_check = Config.Bind(
+            "Debug",
+            "no-bulletin-check",
+            false,
+            "Skip automatic bulletin page turning and expose Start day immediately.").Value;
+        Log.LogInfo($"Plugin {MyPluginInfo.PLUGIN_GUID} is loaded!");
+
+        NeuroSdkSetup.Initialize("PapersPlease");
+        Harmony.CreateAndPatchAll(typeof(Patches.AutoStartPatch));
+        Harmony.CreateAndPatchAll(typeof(Patches.DayStartSequencePatch));
+        Harmony.CreateAndPatchAll(typeof(Patches.StartDayActionManager));
+        Harmony.CreateAndPatchAll(typeof(Patches.GameplayTracePatch));
+        Harmony.CreateAndPatchAll(typeof(Patches.StampTracePatch));
+        Harmony.CreateAndPatchAll(typeof(Patches.DocumentActionManager));
+        Harmony.CreateAndPatchAll(typeof(Patches.ClockActionManager));
+        Harmony.CreateAndPatchAll(typeof(Patches.SpeechContextPatch));
+        Harmony.CreateAndPatchAll(typeof(Patches.CitationContextPatch));
+        Harmony.CreateAndPatchAll(typeof(Patches.InspectionModeManager));
+        Harmony.CreateAndPatchAll(typeof(Patches.RulebookActionManager));
+        Harmony.CreateAndPatchAll(typeof(Patches.RulebookForceManager));
+        Harmony.CreateAndPatchAll(typeof(Patches.StampActionManager));
+        Harmony.CreateAndPatchAll(typeof(Patches.GiveBackActionManager));
+
+    }
+}

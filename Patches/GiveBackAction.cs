@@ -1,0 +1,387 @@
+extern alias Game;
+
+using System;
+using System.Collections;
+using System.Collections.Generic;
+using HarmonyLib;
+using Il2CppInterop.Runtime.InteropTypes;
+using NeuroSdk.Actions;
+using NeuroSdk.Json;
+using NeuroSdk.Websocket;
+using UnityEngine;
+
+namespace PapersPleaseIntegration.Patches
+{
+    internal sealed class GiveBackAction : NeuroAction
+    {
+        private readonly Game::play.day.booth.Booth booth;
+
+        public GiveBackAction(Game::play.day.booth.Booth booth)
+        {
+            this.booth = booth;
+        }
+
+        public override string Name => "Give back all documents";
+        protected override string Description => "Return all traveler documents to the traveler";
+        protected override JsonSchema Schema => null;
+
+        protected override ExecutionResult Validate(ActionJData actionData)
+        {
+            return ExecutionResult.Success("Processing...");
+        }
+
+        protected override void Execute()
+        {
+            GiveBackActionManager.Start(booth);
+        }
+    }
+
+    internal static class GiveBackActionManager
+    {
+        private static GiveBackAction registeredAction;
+        private static int registeredDayId = -1;
+        private static IntPtr registeredTravelerPointer;
+        private static bool busy;
+        private static bool awaitingNextTraveler;
+        private static int awaitingDayId = -1;
+        private static IntPtr awaitingTravelerPointer;
+        private static readonly HashSet<IntPtr> awaitingDocumentPointers = new();
+
+        public static bool IsAwaitingNextTraveler => awaitingNextTraveler;
+
+        [HarmonyPatch(typeof(Game::play.day.booth.Booth), "update")]
+        [HarmonyPostfix]
+        private static void TrackGiveBack(Game::play.day.booth.Booth __instance)
+        {
+            Track(__instance);
+        }
+
+        private static void Track(Game::play.day.booth.Booth booth)
+        {
+            if (ActionSuspension.IsSuspended)
+                return;
+
+            if (booth?.day == null)
+                return;
+
+            if (awaitingNextTraveler && awaitingDayId != booth.day.id)
+            {
+                awaitingNextTraveler = false;
+                awaitingDayId = -1;
+                awaitingTravelerPointer = IntPtr.Zero;
+                awaitingDocumentPointers.Clear();
+                StartDayActionManager.CancelNextTraveller();
+            }
+
+            var documents = GetDocuments(booth);
+            IntPtr travelerPointer = booth.travelerEnt?.Pointer ?? IntPtr.Zero;
+
+            if (awaitingNextTraveler)
+            {
+                if (IsNewTraveler(booth, travelerPointer, documents))
+                {
+                    awaitingNextTraveler = false;
+                    awaitingDayId = -1;
+                    awaitingTravelerPointer = IntPtr.Zero;
+                    awaitingDocumentPointers.Clear();
+                    StartDayActionManager.CancelNextTraveller();
+                    Plugin.Log.LogInfo("New traveler arrived; document actions can be registered again.");
+                }
+                else
+                {
+                    TryRegisterNextTraveller(booth);
+                    return;
+                }
+            }
+
+            if (booth.travelerEnt == null || documents.Count == 0)
+            {
+                Unregister();
+                return;
+            }
+
+            // The passport's engine approval is the source of truth. Manual
+            // stamping and mod stamping both become eligible here.
+            if (!CanGiveBack(booth, documents))
+            {
+                Unregister();
+                return;
+            }
+
+            if (registeredAction != null && registeredDayId == booth.day.id &&
+                registeredTravelerPointer == travelerPointer)
+                return;
+
+            Unregister();
+            if (WebsocketConnection.Instance == null)
+                return;
+
+            registeredAction = new GiveBackAction(booth);
+            NeuroActionHandler.RegisterActions(registeredAction);
+            registeredDayId = booth.day.id;
+            registeredTravelerPointer = travelerPointer;
+            Plugin.Log.LogInfo($"Registered player action '{registeredAction.Name}' after passport approval/denial.");
+        }
+
+        private static bool CanGiveBack(Game::play.day.booth.Booth booth,
+            List<Game::play.day.booth.Paper> documents)
+        {
+            var passport = documents.Find(paper =>
+                string.Equals(paper.def?.id, "Passport", StringComparison.OrdinalIgnoreCase));
+            if (passport == null)
+                return false;
+
+            try
+            {
+                var approval = booth.engine?.getPaperApproval(passport.idWithIndex);
+                return approval != null && approval.isApprovedOrDenied();
+            }
+            catch (Exception ex)
+            {
+                Plugin.Log.LogWarning($"Give back eligibility check failed: {ex.Message}");
+                return false;
+            }
+        }
+
+        private static bool IsNewTraveler(Game::play.day.booth.Booth booth,
+            IntPtr travelerPointer, List<Game::play.day.booth.Paper> documents)
+        {
+            if (documents.Count == 0)
+                return false;
+
+            foreach (var paper in documents)
+            {
+                if (!awaitingDocumentPointers.Contains(paper.Pointer))
+                    return true;
+            }
+
+            // Do not treat a leaving traveler as a new arrival while the old
+            // documents are still present. A changed traveler is sufficient
+            // only when the current passport has no recorded decision yet.
+            if (travelerPointer == IntPtr.Zero || travelerPointer == awaitingTravelerPointer)
+                return false;
+
+            var passport = documents.Find(paper =>
+                string.Equals(paper.def?.id, "Passport", StringComparison.OrdinalIgnoreCase));
+            if (passport == null)
+                return false;
+
+            try
+            {
+                var approval = booth.engine?.getPaperApproval(passport.idWithIndex);
+                return approval == null || !approval.isApprovedOrDenied();
+            }
+            catch (Exception)
+            {
+                return false;
+            }
+        }
+
+        private static void TryRegisterNextTraveller(Game::play.day.booth.Booth booth)
+        {
+            if (!awaitingNextTraveler || booth?.day == null)
+                return;
+
+            try
+            {
+                StartDayActionManager.RegisterNextTraveller(booth);
+            }
+            catch (Exception ex)
+            {
+                Plugin.Log.LogWarning($"Could not register Call next traveller: {ex.Message}");
+            }
+        }
+
+        public static void Start(Game::play.day.booth.Booth booth)
+        {
+            if (ActionSuspension.IsSuspended || busy || booth?.travelerEnt == null ||
+                awaitingNextTraveler || !CanGiveBack(booth, GetDocuments(booth)))
+                return;
+
+            busy = true;
+            if (MainThreadUtil.Instance == null)
+                MainThreadUtil.Setup();
+            MainThreadUtil.Instance.StartCoroutine(RunGiveBack(booth));
+        }
+
+        private static IEnumerator RunGiveBack(Game::play.day.booth.Booth booth)
+        {
+            var routine = GiveBack(booth);
+            while (true)
+            {
+                object current;
+                bool moved;
+                try
+                {
+                    moved = routine.MoveNext();
+                    current = moved ? routine.Current : null;
+                }
+                catch (Exception ex)
+                {
+                    Plugin.Log.LogWarning($"Give back action failed: {ex}");
+                    break;
+                }
+                if (!moved)
+                    break;
+                yield return current;
+            }
+        }
+
+        private static IEnumerator GiveBack(Game::play.day.booth.Booth booth)
+        {
+            try
+            {
+                var documents = GetDocuments(booth);
+                var traveler = booth.travelerEnt;
+                if (documents.Count == 0 || traveler == null)
+                    yield break;
+
+                foreach (var paper in documents)
+                {
+                    var item = paper.deskItem;
+                    if (item == null)
+                        continue;
+
+                    var travelerWorldPos = traveler.worldPos();
+                    var body = traveler.getBodyPosInWorld(travelerWorldPos) ?? travelerWorldPos;
+                    var itemRect = item.worldRect();
+                    var start = item.autoUnclippedCenter();
+                    if (body == null || itemRect == null || start == null)
+                        continue;
+
+                    var travelerRect = traveler.worldRect();
+                    double travelerCenterX;
+                    double travelerCenterY;
+                    if (travelerRect != null && travelerRect.w > 0 && travelerRect.h > 0)
+                    {
+                        // worldRect is anchored at the traveler's top-left;
+                        // add half its dimensions before subtracting the
+                        // document's half dimensions for the drag target.
+                        travelerCenterX = travelerRect.x + travelerRect.w / 2;
+                        travelerCenterY = travelerRect.y + travelerRect.h / 2;
+                    }
+                    else
+                    {
+                        travelerCenterX = body.x + traveler.travelerWidth / 2;
+                        travelerCenterY = body.y + traveler.travelerHeight / 2;
+                    }
+                    // Visually tuned handoff placement: use the traveler center
+                    // directly on X. The previous top-left correction
+                    // (- itemRect.w / 2 + 20) was disabled because it placed the
+                    // document too far left. Adjust here if it regresses.
+                    var target = new Game::app.vis.PointData(
+                        travelerCenterX,// - itemRect.w / 2 + 20,
+                        travelerCenterY - itemRect.h / 2);
+                    Plugin.Log.LogInfo($"Give back: dragging {paper.idWithIndex} from {Point(start)} to traveler target {Point(target)}; travelerWorld={Point(travelerWorldPos)}; travelerBody={Point(body)}; travelerRect={Rect(travelerRect)}; travelerSize={traveler.travelerWidth},{traveler.travelerHeight}; documentRect={Rect(itemRect)}; giveable={booth.deskItem_testGiveable(item)}; canGive={item.get_canGive()}.");
+                    var dragRoutine = DocumentActionManager.DragWithNativeReact(item, start, target);
+                    while (dragRoutine.MoveNext())
+                        yield return dragRoutine.Current;
+                    if (!DocumentActionManager.nativeDragSucceeded)
+                    {
+                        Plugin.Log.LogWarning($"Give back: could not drag {paper.idWithIndex}.");
+                        continue;
+                    }
+                    yield return new WaitForSecondsRealtime(0.25f);
+                    var giveable = booth.deskItem_testGiveable(item);
+                    Plugin.Log.LogInfo($"Give back: after drag {paper.idWithIndex} wasGiven={item.get_wasGiven()}; giveable={giveable}; canGive={item.get_canGive()}; remainingDocuments={GetDocuments(booth).Count}.");
+                    if (!item.get_wasGiven() && giveable == Game::play.day.booth.Giveable.YES_NOW)
+                    {
+                        // The isolated drag does not update the normal give
+                        // icon. Use the same native callback as a real drop.
+                        booth.deskItem_onGiven(item);
+                        Plugin.Log.LogInfo($"Give back: invoked native deskItem_onGiven for {paper.idWithIndex}.");
+                    }
+                    yield return new WaitForSecondsRealtime(0.75f);
+                    Plugin.Log.LogInfo($"Give back: {paper.idWithIndex} wasGiven={item.get_wasGiven()}; finalWorld={Point(item.worldPos())}; finalRect={Rect(item.worldRect())}; remainingDocuments={GetDocuments(booth).Count}.");
+                }
+
+                yield return new WaitForSecondsRealtime(0.75f);
+                var remaining = GetDocuments(booth);
+                bool allGiven = remaining.Count == 0 || documents.TrueForAll(paper =>
+                    paper.deskItem == null || paper.deskItem.get_wasGiven());
+                if (allGiven)
+                {
+                    NeuroContext.Support("Gave back all documents");
+                    CompleteTraveler(booth, documents, traveler?.Pointer ?? IntPtr.Zero);
+                }
+                else
+                {
+                    Plugin.Log.LogWarning($"Give back action could not confirm every document; remaining={remaining.Count}.");
+                }
+            }
+            finally
+            {
+                busy = false;
+            }
+        }
+
+        private static void CompleteTraveler(Game::play.day.booth.Booth booth,
+            List<Game::play.day.booth.Paper> documents, IntPtr travelerPointer)
+        {
+            awaitingNextTraveler = true;
+            awaitingDayId = booth.day?.id ?? -1;
+            awaitingTravelerPointer = travelerPointer;
+            awaitingDocumentPointers.Clear();
+            foreach (var paper in documents)
+                awaitingDocumentPointers.Add(paper.Pointer);
+
+            // Remove every action belonging to the completed traveler. The
+            // Track methods stay suppressed until a new traveler is detected.
+            DocumentActionManager.Reset();
+            StampActionManager.Reset();
+            StartDayActionManager.Reset();
+            Unregister();
+            Plugin.Log.LogInfo("All documents given back; traveler actions unregistered. Waiting to call next traveller.");
+            TryRegisterNextTraveller(booth);
+        }
+
+        private static List<Game::play.day.booth.Paper> GetDocuments(Game::play.day.booth.Booth booth)
+        {
+            var documents = new List<Game::play.day.booth.Paper>();
+            if (booth?.papers == null)
+                return documents;
+
+            var node = booth.papers.h;
+            for (int i = 0; node != null && i < 40; i++)
+            {
+                try
+                {
+                    var paper = ((Il2CppObjectBase)node.item).Cast<Game::play.day.booth.Paper>();
+                    if (paper.def?.fromTraveler == true || paper.def?.id == "Passport")
+                        documents.Add(paper);
+                }
+                catch (Exception)
+                {
+                }
+                node = node.next;
+            }
+            return documents;
+        }
+
+        private static string Point(Game::app.vis.PointData point)
+        {
+            return point == null ? "null" : $"{point.x},{point.y}";
+        }
+
+        private static string Rect(Game::app.vis.Rect rect)
+        {
+            return rect == null ? "null" : $"{rect.x},{rect.y},{rect.w},{rect.h}";
+        }
+
+        public static void Suspend()
+        {
+            Unregister();
+        }
+
+        private static void Unregister()
+        {
+            if (registeredAction == null)
+                return;
+            if (WebsocketConnection.Instance != null)
+                NeuroActionHandler.UnregisterActions(registeredAction);
+            registeredAction = null;
+            registeredDayId = -1;
+            registeredTravelerPointer = IntPtr.Zero;
+        }
+    }
+}

@@ -1,0 +1,446 @@
+extern alias Game;
+
+using System;
+using System.Collections;
+using System.Collections.Generic;
+using HarmonyLib;
+using Il2CppInterop.Runtime.InteropTypes;
+using NeuroSdk.Actions;
+using NeuroSdk.Json;
+using NeuroSdk.Websocket;
+using UnityEngine;
+
+namespace PapersPleaseIntegration.Patches
+{
+    internal sealed class StampAction : NeuroAction
+    {
+        private readonly Game::play.day.booth.Booth booth;
+        private readonly Game::play.day.booth.Paper paper;
+
+        public StampAction(Game::play.day.booth.Booth booth,
+            Game::play.day.booth.Paper paper, bool approved)
+        {
+            this.booth = booth;
+            this.paper = paper;
+            Approved = approved;
+        }
+
+        public bool Approved { get; }
+        internal IntPtr PaperPointer => paper.Pointer;
+        public override string Name => (Approved ? "Approve " : "Deny ") + FriendlyDocumentName(paper.def?.id);
+        protected override string Description => Approved
+            ? "Stamp the passport as approved"
+            : "Stamp the passport as denied";
+        protected override JsonSchema Schema => null;
+
+        protected override ExecutionResult Validate(ActionJData actionData)
+        {
+            return ExecutionResult.Success("Processing...");
+        }
+
+        protected override void Execute()
+        {
+            StampActionManager.Start(booth, paper, Approved);
+        }
+
+        private static string FriendlyDocumentName(string id)
+        {
+            if (string.IsNullOrWhiteSpace(id))
+                return "document";
+            return char.ToLowerInvariant(id[0]) + id.Substring(1);
+        }
+    }
+
+    internal static class StampActionManager
+    {
+        private static readonly List<StampAction> registeredActions = new();
+        private static readonly HashSet<string> busyActions = new();
+        private static IntPtr activeTravelerPointer;
+        private static int activeDayId = -1;
+
+        [HarmonyPatch(typeof(Game::play.day.booth.Booth), "update")]
+        [HarmonyPostfix]
+        private static void TrackStampActions(Game::play.day.booth.Booth __instance)
+        {
+            Track(__instance);
+        }
+
+        private static void Track(Game::play.day.booth.Booth booth)
+        {
+            if (ActionSuspension.IsSuspended)
+                return;
+
+            if (booth?.day == null || booth.papers?.length <= 0)
+                return;
+
+            if (GiveBackActionManager.IsAwaitingNextTraveler)
+            {
+                if (registeredActions.Count > 0 || activeTravelerPointer != IntPtr.Zero)
+                    Reset();
+                return;
+            }
+
+            var documents = new List<Game::play.day.booth.Paper>();
+            var node = booth.papers?.h;
+            for (int i = 0; node != null && i < 40; i++)
+            {
+                try
+                {
+                    var paper = ((Il2CppObjectBase)node.item).Cast<Game::play.day.booth.Paper>();
+                    if (paper.def?.fromTraveler == true || paper.def?.id == "Passport")
+                        documents.Add(paper);
+                }
+                catch (Exception)
+                {
+                }
+                node = node.next;
+            }
+
+            if (documents.Count == 0)
+            {
+                if (registeredActions.Count > 0 || activeTravelerPointer != IntPtr.Zero)
+                    Reset();
+                return;
+            }
+
+            IntPtr travelerPointer = documents[0].boothEnv?.traveler?.Pointer ?? IntPtr.Zero;
+            if (activeDayId != booth.day.id || activeTravelerPointer != travelerPointer)
+            {
+                UnregisterAll();
+                busyActions.Clear();
+                activeDayId = booth.day.id;
+                activeTravelerPointer = travelerPointer;
+            }
+
+            if (WebsocketConnection.Instance == null)
+                return;
+
+            foreach (var paper in documents)
+            {
+                RegisterAction(booth, paper, true);
+                RegisterAction(booth, paper, false);
+            }
+        }
+
+        private static void RegisterAction(Game::play.day.booth.Booth booth,
+            Game::play.day.booth.Paper paper, bool approved)
+        {
+            string key = Key(paper, approved);
+            if (busyActions.Contains(key) ||
+                registeredActions.Exists(action => action.PaperPointer == paper.Pointer && action.Approved == approved))
+                return;
+
+            var action = new StampAction(booth, paper, approved);
+            NeuroActionHandler.RegisterActions(action);
+            registeredActions.Add(action);
+            Plugin.Log.LogInfo($"Registered player action '{action.Name}'.");
+        }
+
+        public static void Start(Game::play.day.booth.Booth booth,
+            Game::play.day.booth.Paper paper, bool approved)
+        {
+            if (ActionSuspension.IsSuspended || paper?.deskItem == null ||
+                GiveBackActionManager.IsAwaitingNextTraveler)
+                return;
+
+            string key = Key(paper, approved);
+            if (busyActions.Contains(key))
+                return;
+
+            busyActions.Add(key);
+            if (MainThreadUtil.Instance == null)
+                MainThreadUtil.Setup();
+            MainThreadUtil.Instance.StartCoroutine(RunStampAction(booth, paper, approved, key));
+        }
+
+        private static IEnumerator RunStampAction(Game::play.day.booth.Booth booth,
+            Game::play.day.booth.Paper paper, bool approved, string key)
+        {
+            var routine = StampAndSend(booth, paper, approved, key);
+            while (true)
+            {
+                object current;
+                bool moved;
+                try
+                {
+                    moved = routine.MoveNext();
+                    current = moved ? routine.Current : null;
+                }
+                catch (Exception ex)
+                {
+                    Plugin.Log.LogWarning($"Stamp action failed for {paper.def?.id}: {ex}");
+                    break;
+                }
+                if (!moved)
+                    break;
+                yield return current;
+            }
+        }
+
+        private static IEnumerator StampAndSend(Game::play.day.booth.Booth booth,
+            Game::play.day.booth.Paper paper, bool approved, string key)
+        {
+            bool success = false;
+            try
+            {
+                var bar = ((Il2CppObjectBase)booth.stampBar).Cast<Game::play.day.booth.StampBar>();
+                if (bar == null)
+                {
+                    Plugin.Log.LogWarning($"{paper.def?.id}: stamp bar is unavailable.");
+                    yield break;
+                }
+
+                if (!bar.get_open() && !bar.autoIsAnimating())
+                {
+                    Plugin.Log.LogInfo($"{paper.def?.id}: opening the stamp bar through its native click callback.");
+                    bar.approveDenyBarPieces_onClickBar();
+                }
+
+                bool open = false;
+                for (int i = 0; i < 60; i++)
+                {
+                    if (bar.get_open() && !bar.autoIsAnimating())
+                    {
+                        open = true;
+                        break;
+                    }
+                    yield return new WaitForSecondsRealtime(0.05f);
+                }
+                if (!open)
+                {
+                    Plugin.Log.LogWarning($"{paper.def?.id}: stamp bar did not finish opening.");
+                    yield break;
+                }
+
+                var stamp = approved ? bar.approveStamp : bar.denyStamp;
+                if (stamp == null)
+                {
+                    Plugin.Log.LogWarning($"{paper.def?.id}: requested stamp is unavailable.");
+                    yield break;
+                }
+
+                var item = paper.deskItem;
+                var initialRect = item.worldRect();
+                var initialWorld = item.worldPos();
+                if (initialRect != null &&
+                    (initialRect.w < 100 || initialRect.h < 100 ||
+                     (initialWorld != null && initialWorld.y > 200)))
+                {
+                    // A passport can still be in the carousel when Approve
+                    // is invoked without Inspect. Move it to the native desk
+                    // work area first so the stamp drag starts from a mounted
+                    // document rather than a tiny clipped carousel rect.
+                    var workTarget = GetDeskWorkTarget(booth);
+                    var workStart = item.autoUnclippedCenter();
+                    if (workTarget != null && workStart != null)
+                    {
+                        Plugin.Log.LogInfo($"{paper.def?.id}: preparing uninspected passport at {Point(initialWorld)}; desk work target={Point(workTarget)}.");
+                        var prepareRoutine = DocumentActionManager.DragWithNativeReact(item, workStart, workTarget);
+                        while (prepareRoutine.MoveNext())
+                            yield return prepareRoutine.Current;
+                        if (!DocumentActionManager.nativeDragSucceeded)
+                        {
+                            Plugin.Log.LogWarning($"{paper.def?.id}: could not move the passport to the desk work area.");
+                            yield break;
+                        }
+                        yield return new WaitForSecondsRealtime(0.2f);
+                    }
+                }
+
+                for (int attempt = 0; attempt < 3; attempt++)
+                {
+                    var itemRect = item.worldRect();
+                    var stampRect = stamp.worldRect();
+                    if (itemRect == null || stampRect == null)
+                        break;
+
+                    var stampClick = stamp.autoClickWorldPos();
+                    var visaCenter = item.visaCenter ?? paper.def?.visaCenter;
+                    double fullWidth = item.width() > 0 ? item.width() : itemRect.w;
+                    double fullHeight = item.height() > 0 ? item.height() : itemRect.h;
+                    // Visually tuned native-drag offsets for Approve/Deny.
+                    // Native dragging subtracts the grab offset from the pointer
+                    // target: X is half the passport width and Y is one quarter
+                    // of its height. Adjust both with the desired target if needed.
+                    double dragOffsetX = fullWidth / 2;
+                    double dragOffsetY = fullHeight / 4;
+                    double desiredX;
+                    double desiredY;
+                    if (stampClick != null && visaCenter != null)
+                    {
+                        // visaCenter is the document-local center of the
+                        // entry-visa page. Convert that center to the drag's
+                        // top-left target using the native stamp work point.
+                        desiredX = stampClick.x - visaCenter.x;
+                        // Tuned vertical visa placement for Approve/Deny:
+                        // keep the +visaCenter.y / 8 offset unless the visual
+                        // alignment regresses; adjust it here if necessary.
+                        desiredY = stampClick.y + visaCenter.y / 8;
+                    }
+                    else
+                    {
+                        // Fallback equivalent of the primary branch: use the
+                        // stamp rectangle center as the click position and the
+                        // passport's quarter-height entry anchor as visaCenter.
+                        // Keep the same "subtract half of visaCenter.y" logic.
+                        double fallbackClickY = stampRect.y + stampRect.h / 2;
+                        double fallbackVisaCenterY = fullHeight / 4;
+                        desiredX = stampRect.x + stampRect.w / 2 - fullWidth / 2;
+                        desiredY = fallbackClickY - fallbackVisaCenterY / 2;
+                    }
+                    var currentWorld = item.worldPos();
+                    double currentX = currentWorld?.x ?? itemRect.x;
+                    double currentY = currentWorld?.y ?? itemRect.y;
+                    double errorX = desiredX - currentX;
+                    double errorY = desiredY - currentY;
+                    Plugin.Log.LogInfo($"{paper.def?.id}: stamp positioning attempt {attempt + 1}; passportRect={Rect(itemRect)}; passportWorld={Point(currentWorld)}; stampRect={Rect(stampRect)}; stampClick={Point(stampClick)}; visaCenter={Point(visaCenter)}; innerHeight={item.innerHeight()}; fullHeight={item.height()}; desired={desiredX},{desiredY}; error={errorX},{errorY}.");
+                    if (System.Math.Abs(errorX) < 3 && System.Math.Abs(errorY) < 3)
+                        break;
+
+                    // Native dragging uses a pointer position and subtracts
+                    // the grab offset. Use a quarter-height vertical offset
+                    // so the visa area finishes at the requested position.
+                    var start = new Game::app.vis.PointData(
+                        currentX + dragOffsetX, currentY + dragOffsetY);
+                    var target = new Game::app.vis.PointData(
+                        desiredX + dragOffsetX, desiredY + dragOffsetY);
+                    Plugin.Log.LogInfo($"{paper.def?.id}: dragging with quarter-height offset {dragOffsetX},{dragOffsetY} to pointer target {Point(target)}.");
+                    var dragRoutine = DocumentActionManager.DragWithNativeReact(item, start, target);
+                    while (dragRoutine.MoveNext())
+                        yield return dragRoutine.Current;
+                    if (!DocumentActionManager.nativeDragSucceeded)
+                    {
+                        Plugin.Log.LogWarning($"{paper.def?.id}: could not drag the passport into stamping position.");
+                        yield break;
+                    }
+                    yield return new WaitForSecondsRealtime(0.1f);
+                }
+
+                Plugin.Log.LogInfo($"{paper.def?.id}: stamping {paper.idWithIndex} with {(approved ? "Approve" : "Deny")}; passportWorld={Point(item.worldPos())}; passportRect={Rect(item.worldRect())}; stampRect={Rect(stamp.worldRect())}; click={Point(stamp.autoClickWorldPos())}.");
+                ClickStamp(stamp);
+                yield return new WaitForSecondsRealtime(0.75f);
+
+                var approval = booth.engine?.getPaperApproval(paper.idWithIndex);
+                bool applied = approved ? approval?.isApproved() == true : approval?.isDenied() == true;
+                Plugin.Log.LogInfo($"{paper.def?.id}: stamp completed; stamping={stamp.get_stamping()}; approval={approval?.ToString()}; applied={applied}.");
+                if (!applied)
+                {
+                    Plugin.Log.LogWarning($"{paper.def?.id}: the game did not record the stamp; position the passport under the stamp and retry.");
+                    yield break;
+                }
+
+                success = true;
+                NeuroContext.Support(approved ? "Approved passport" : "Denied passport");
+                Plugin.Log.LogInfo($"{paper.def?.id}: {(approved ? "approved" : "denied")} action completed.");
+            }
+            finally
+            {
+                busyActions.Remove(key);
+                if (!success)
+                    Plugin.Log.LogInfo($"Stamp action finished without a recorded approval for {paper.def?.id}.");
+            }
+        }
+
+        private static Game::app.vis.PointData GetDeskWorkTarget(Game::play.day.booth.Booth booth)
+        {
+            var layout = booth.trunk?.trunkEnv?.layout;
+            var inner = layout?.boothInnerClamp ?? layout?.boothInner;
+            if (inner == null)
+                return null;
+
+            double bottom = layout.boothMountDragBottomY;
+            if (bottom <= inner.y || bottom > inner.y + inner.h)
+                bottom = inner.y + inner.h * 0.9;
+            var target = new Game::app.vis.PointData(inner.x + inner.w / 2, bottom);
+            booth.convertLocalToWorld(target);
+            return target;
+        }
+
+        private static void ClickStamp(Game::play.day.booth.Stamp stamp)
+        {
+            var input = new Game::app.ent.Input(stamp.worldRect());
+            var pointer = input.getMainPointer();
+            var click = stamp.autoClickWorldPos();
+            if (pointer == null || click == null)
+                throw new InvalidOperationException("Stamp pointer or click position is unavailable.");
+
+            bool oldDown = pointer.down;
+            bool oldJustDown = pointer.justDown;
+            bool oldJustUp = pointer.justUp;
+            var oldWorld = pointer.worldPos;
+            var oldPreWorld = pointer.preWorldPos;
+            var oldJustDownWorld = pointer.justDownWorldPos;
+            var oldCapturing = pointer.capturingEnt;
+            try
+            {
+                pointer.down = true;
+                pointer.justDown = true;
+                pointer.justUp = false;
+                pointer.worldPos = click;
+                pointer.preWorldPos = click;
+                pointer.justDownWorldPos = click;
+                stamp.react(input);
+                // stamp() is a no-op when react() already entered the down state.
+                stamp.stamp();
+                pointer.preWorldPos = pointer.worldPos;
+                pointer.down = false;
+                pointer.justDown = false;
+                pointer.justUp = true;
+                stamp.react(input);
+                Plugin.Log.LogInfo($"Native stamp click: {stamp.approvalType}; click={Point(click)}; stamping={stamp.get_stamping()}.");
+            }
+            finally
+            {
+                pointer.down = oldDown;
+                pointer.justDown = oldJustDown;
+                pointer.justUp = oldJustUp;
+                pointer.worldPos = oldWorld;
+                pointer.preWorldPos = oldPreWorld;
+                pointer.justDownWorldPos = oldJustDownWorld;
+                pointer.capturingEnt = oldCapturing;
+            }
+        }
+
+        private static string Key(Game::play.day.booth.Paper paper, bool approved)
+        {
+            return $"{paper.Pointer}:{(approved ? "approve" : "deny")}";
+        }
+
+        private static string Point(Game::app.vis.PointData point)
+        {
+            return point == null ? "null" : $"{point.x},{point.y}";
+        }
+
+        private static string Rect(Game::app.vis.Rect rect)
+        {
+            return rect == null ? "null" : $"{rect.x},{rect.y},{rect.w},{rect.h}";
+        }
+
+        private static void UnregisterAction(StampAction action)
+        {
+            registeredActions.Remove(action);
+            if (WebsocketConnection.Instance != null)
+                NeuroActionHandler.UnregisterActions(action);
+        }
+
+        private static void UnregisterAll()
+        {
+            if (WebsocketConnection.Instance != null)
+                NeuroActionHandler.UnregisterActions(registeredActions.ToArray());
+            registeredActions.Clear();
+        }
+
+        public static void Suspend()
+        {
+            UnregisterAll();
+        }
+
+        public static void Reset()
+        {
+            UnregisterAll();
+            busyActions.Clear();
+            activeTravelerPointer = IntPtr.Zero;
+            activeDayId = -1;
+        }
+    }
+}
