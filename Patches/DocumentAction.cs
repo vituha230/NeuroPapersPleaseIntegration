@@ -47,6 +47,8 @@ namespace PapersPleaseIntegration.Patches
                 return "document";
             if (string.Equals(id, "EntryTicket", StringComparison.OrdinalIgnoreCase))
                 return "Entry Ticket";
+            if (string.Equals(id, "EntryPermit", StringComparison.OrdinalIgnoreCase))
+                return "Entry Permit";
             return char.ToLowerInvariant(id[0]) + id.Substring(1);
         }
     }
@@ -733,14 +735,22 @@ namespace PapersPleaseIntegration.Patches
         internal static Game::app.vis.PointData FindInspectionTarget(
             Game::play.day.booth.Booth booth, Game::play.day.booth.Paper paper)
         {
-            // Captured from the native EntryTicket dragCurStagePos after the
-            // player positioned it. This is the same coordinate space used by
-            // DragWithNativeReact; all other documents keep the native target.
+            // Captured from native dragCurStagePos after the player positioned
+            // these documents. This is the same coordinate space used by
+            // DragWithNativeReact; other documents keep the native target.
             if (string.Equals(paper?.def?.id, "EntryTicket", StringComparison.OrdinalIgnoreCase))
             {
                 var entryTicketTarget = new Game::app.vis.PointData(276, 165);
                 Plugin.Log.LogInfo($"Inspect EntryTicket: using manual target {entryTicketTarget.x},{entryTicketTarget.y}.");
                 return entryTicketTarget;
+            }
+            if (string.Equals(paper?.def?.id, "EntryPermit", StringComparison.OrdinalIgnoreCase))
+            {
+                // Latest day-4 native drag ended at (256,204) when the Entry
+                // Permit was positioned for inspection.
+                var entryPermitTarget = new Game::app.vis.PointData(256, 204);
+                Plugin.Log.LogInfo($"Inspect EntryPermit: using observed target {entryPermitTarget.x},{entryPermitTarget.y}.");
+                return entryPermitTarget;
             }
 
             try
