@@ -105,12 +105,29 @@ namespace PapersPleaseIntegration.Patches
             return $"{monthName} {date.getDate()}, {date.getFullYear()}";
         }
 
+        // BrothelHelp is an image-backed paper. Its prose is therefore not
+        // available through FactSet. This is the text from the supplied note
+        // image, used only when the native document has no readable fields.
+        private const string BrothelHelpImageText =
+            "A man named Dari Ludum promised me and my sister good work in Arstotzka.\n\n" +
+            "I do not trust him. I am afraid he will take my passport and force me to work at brothel. He is in line today.\n\n" +
+            "Please do something.";
+
         public static void Document(Game::play.day.booth.Booth booth,
             Game::play.day.booth.Paper paper)
         {
             var env = paper.boothEnv ?? booth.engine?.env;
+            bool isBrothelHelp = string.Equals(paper?.def?.id, "BrothelHelp",
+                StringComparison.OrdinalIgnoreCase);
             if (env?.facts == null || string.IsNullOrEmpty(paper.def?.id))
+            {
+                if (isBrothelHelp)
+                {
+                    Plugin.Log.LogInfo("Inspect BrothelHelp: sending image-backed note text.");
+                    Send("note", BrothelHelpImageText);
+                }
                 return;
+            }
 
             string prefix = paper.def.id + "/";
             var paths = new List<string>();
@@ -195,8 +212,17 @@ namespace PapersPleaseIntegration.Patches
                     parts.Insert(0, $"Country: {country}");
             }
 
+            if (parts.Count == 0 && isBrothelHelp)
+            {
+                parts.Add(BrothelHelpImageText);
+                Plugin.Log.LogInfo("Inspect BrothelHelp: no native text facts; sending image-backed note text.");
+            }
+
             if (parts.Count > 0)
-                Send(paper.def.id, string.Join("\n", parts));
+            {
+                string category = isBrothelHelp ? "note" : paper.def.id;
+                Send(category, string.Join("\n", parts));
+            }
         }
 
         private static string FriendlyField(string field)

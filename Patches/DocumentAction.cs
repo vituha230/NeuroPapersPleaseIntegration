@@ -49,6 +49,10 @@ namespace PapersPleaseIntegration.Patches
                 return "Entry Ticket";
             if (string.Equals(id, "EntryPermit", StringComparison.OrdinalIgnoreCase))
                 return "Entry Permit";
+            if (string.Equals(id, "WorkPermit", StringComparison.OrdinalIgnoreCase))
+                return "Work Permit";
+            if (string.Equals(id, "BrothelHelp", StringComparison.OrdinalIgnoreCase))
+                return "note";
             if (string.Equals(id, "VisaSlip", StringComparison.OrdinalIgnoreCase))
                 return "Visa Slip";
             if (string.Equals(id, "Fingerprints", StringComparison.OrdinalIgnoreCase) ||
@@ -81,6 +85,13 @@ namespace PapersPleaseIntegration.Patches
         private static double additionalContextStartedAt;
         private static double additionalContextReadySince = -1;
         private static int additionalContextLastDocumentCount = -1;
+        private static int brothelHelpCounterDayId = -1;
+        private static IntPtr brothelHelpCounterPaperPointer;
+        private static Game::app.vis.PointData brothelHelpCounterPosition;
+        private static bool brothelHelpReturnRequested;
+        private static bool brothelHelpReturnBusy;
+        private static int brothelHelpReturnDayId = -1;
+        private static IntPtr brothelHelpReturnPaperPointer;
 
         [HarmonyPatch(typeof(Game::play.day.booth.Booth), "update")]
         [HarmonyPostfix]
@@ -122,9 +133,16 @@ namespace PapersPleaseIntegration.Patches
             if (booth?.day == null || booth.papers?.length <= 0)
                 return;
 
+            RememberBrothelHelpCounterPosition(booth);
+
             if (GiveBackActionManager.IsAwaitingNextTraveler)
             {
-                if (registeredActions.Count > 0 || activeTravelerPointer != IntPtr.Zero)
+                // BrothelHelp can arrive after the passport and other normal
+                // documents have already been returned. Keep its inspection
+                // action available during the native departure wait instead
+                // of deleting it with the completed traveller's actions.
+                if (!TrackLateBrothelHelpInspection(booth) &&
+                    (registeredActions.Count > 0 || activeTravelerPointer != IntPtr.Zero))
                     Reset();
                 return;
             }
@@ -164,6 +182,176 @@ namespace PapersPleaseIntegration.Patches
             }
         }
 
+        [HarmonyPatch(typeof(Game::play.day.border.Border), "outerBoothButton_onClick")]
+        [HarmonyPrefix]
+        private static void ReturnBrothelHelpBeforeNextTraveller(
+            Game::play.day.border.Border __instance)
+        {
+            var booth = __instance?.booth;
+            if (booth?.day == null || !GiveBackActionManager.IsAwaitingNextTraveler)
+                return;
+
+            // Run before the native megaphone callback. The coroutine yields
+            // first, allowing the native click to proceed before the drag.
+            RequestBrothelHelpReturn(booth);
+        }
+
+        private static void RememberBrothelHelpCounterPosition(
+            Game::play.day.booth.Booth booth)
+        {
+            var paper = FindBrothelHelp(booth);
+            var item = paper?.deskItem;
+            if (booth?.day == null || item == null)
+                return;
+
+            if (brothelHelpCounterDayId == booth.day.id &&
+                brothelHelpCounterPaperPointer == paper.Pointer &&
+                brothelHelpCounterPosition != null)
+                return;
+
+            var start = item.autoUnclippedCenter();
+            if (start == null)
+                return;
+
+            brothelHelpCounterDayId = booth.day.id;
+            brothelHelpCounterPaperPointer = paper.Pointer;
+            brothelHelpCounterPosition = new Game::app.vis.PointData(start.x, start.y);
+            brothelHelpReturnRequested = false;
+            brothelHelpReturnDayId = -1;
+            brothelHelpReturnPaperPointer = IntPtr.Zero;
+            Plugin.Log.LogInfo(
+                $"BrothelHelp: remembered counter position {start.x},{start.y}; no slot required.");
+        }
+
+        private static Game::play.day.booth.Paper FindBrothelHelp(
+            Game::play.day.booth.Booth booth)
+        {
+            return GetTravelerDocuments(booth).Find(paper =>
+                string.Equals(paper.def?.id, "BrothelHelp", StringComparison.OrdinalIgnoreCase));
+        }
+
+        private static void RequestBrothelHelpReturn(Game::play.day.booth.Booth booth)
+        {
+            if (booth?.day == null || ActionSuspension.IsSuspended ||
+                brothelHelpReturnRequested || brothelHelpReturnBusy)
+                return;
+
+            var paper = FindBrothelHelp(booth);
+            if (paper?.deskItem == null)
+                return;
+
+            RememberBrothelHelpCounterPosition(booth);
+            if (brothelHelpCounterPosition == null ||
+                brothelHelpCounterDayId != booth.day.id ||
+                brothelHelpCounterPaperPointer != paper.Pointer)
+            {
+                Plugin.Log.LogWarning("BrothelHelp: no saved counter position is available.");
+                return;
+            }
+
+            brothelHelpReturnRequested = true;
+            brothelHelpReturnBusy = true;
+            brothelHelpReturnDayId = booth.day.id;
+            brothelHelpReturnPaperPointer = paper.Pointer;
+            if (MainThreadUtil.Instance == null)
+                MainThreadUtil.Setup();
+            MainThreadUtil.Instance.StartCoroutine(ReturnBrothelHelpRoutine(booth, paper));
+            Plugin.Log.LogInfo("BrothelHelp: requested return to the counter after next traveller.");
+        }
+
+        private static IEnumerator ReturnBrothelHelpRoutine(
+            Game::play.day.booth.Booth booth, Game::play.day.booth.Paper paper)
+        {
+            try
+            {
+                // Let the native next-traveller callback finish this frame.
+                yield return null;
+
+                // Never compete with an inspection, stamp, or give-back drag.
+                while (activeDragItem != null)
+                    yield return null;
+
+                if (booth?.day == null || brothelHelpReturnDayId != booth.day.id ||
+                    brothelHelpReturnPaperPointer != paper.Pointer)
+                    yield break;
+
+                var item = paper.deskItem;
+                if (item == null)
+                    yield break;
+
+                var target = brothelHelpCounterPosition;
+                var start = item.autoUnclippedCenter();
+                if (target == null || start == null)
+                    yield break;
+
+                if (System.Math.Abs(start.x - target.x) < 0.5 &&
+                    System.Math.Abs(start.y - target.y) < 0.5)
+                {
+                    Plugin.Log.LogInfo("BrothelHelp: note is already at its counter position.");
+                    yield break;
+                }
+
+                Plugin.Log.LogInfo(
+                    $"BrothelHelp: returning note from {start.x},{start.y} to counter position {target.x},{target.y}.");
+                var dragRoutine = DragWithNativeReact(item, start, target);
+                while (true)
+                {
+                    object current;
+                    bool moved;
+                    try
+                    {
+                        moved = dragRoutine.MoveNext();
+                        current = moved ? dragRoutine.Current : null;
+                    }
+                    catch (Exception ex)
+                    {
+                        Plugin.Log.LogWarning($"BrothelHelp: counter return drag failed: {ex.Message}");
+                        break;
+                    }
+                    if (!moved)
+                        break;
+                    yield return current;
+                }
+                (dragRoutine as IDisposable)?.Dispose();
+
+                if (!nativeDragSucceeded)
+                    Plugin.Log.LogWarning("BrothelHelp: counter return drag did not complete.");
+                else
+                    Plugin.Log.LogInfo("BrothelHelp: note returned to the counter; native drop completed.");
+            }
+            finally
+            {
+                brothelHelpReturnBusy = false;
+            }
+        }
+
+        private static bool TrackLateBrothelHelpInspection(Game::play.day.booth.Booth booth)
+        {
+            if (booth?.day == null || booth.papers?.length <= 0)
+                return false;
+
+            var notes = GetTravelerDocuments(booth).FindAll(paper =>
+                string.Equals(paper.def?.id, "BrothelHelp", StringComparison.OrdinalIgnoreCase));
+            if (notes.Count == 0)
+                return false;
+
+            if (WebsocketConnection.Instance == null)
+                return true;
+
+            foreach (var paper in notes)
+            {
+                if (handledPapers.Contains(paper.Pointer) || busyPapers.Contains(paper.Pointer) ||
+                    registeredActions.Exists(action => action.PaperPointer == paper.Pointer))
+                    continue;
+
+                var action = new DocumentAction(booth, paper);
+                NeuroActionHandler.RegisterActions(action);
+                registeredActions.Add(action);
+                Plugin.Log.LogInfo($"Registered late traveller action '{action.Name}'.");
+            }
+            return true;
+        }
+
         private static List<Game::play.day.booth.Paper> GetTravelerDocuments(
             Game::play.day.booth.Booth booth, bool includeAdditional = false)
         {
@@ -185,11 +373,13 @@ namespace PapersPleaseIntegration.Patches
                     bool isFingerprints = string.Equals(paperId, "Fingerprints",
                         StringComparison.OrdinalIgnoreCase) ||
                         string.Equals(paperId, "Fingerprint", StringComparison.OrdinalIgnoreCase);
+                    bool isBrothelHelp = string.Equals(paperId, "BrothelHelp",
+                        StringComparison.OrdinalIgnoreCase);
                     if (!isHint && !isCitation && !isFingerprintBlank && !isIdentityRecord &&
                         (paper.def?.fromTraveler == true || paper.def?.id == "Passport" ||
                          string.Equals(paper.def?.id, "Pezpert", StringComparison.OrdinalIgnoreCase) ||
                          string.Equals(paper.def?.id, "VisaSlip", StringComparison.OrdinalIgnoreCase) ||
-                         isFingerprints ||
+                         isFingerprints || isBrothelHelp ||
                          (includeAdditional && IsPotentialAdditionalTravellerPaper(paper))))
                         documents.Add(paper);
                 }
@@ -439,7 +629,8 @@ namespace PapersPleaseIntegration.Patches
                 string.Equals(paper.def?.id, "Pezpert", StringComparison.OrdinalIgnoreCase) ||
                 string.Equals(paper.def?.id, "VisaSlip", StringComparison.OrdinalIgnoreCase) ||
                 string.Equals(paper.def?.id, "Fingerprints", StringComparison.OrdinalIgnoreCase) ||
-                string.Equals(paper.def?.id, "Fingerprint", StringComparison.OrdinalIgnoreCase);
+                string.Equals(paper.def?.id, "Fingerprint", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(paper.def?.id, "BrothelHelp", StringComparison.OrdinalIgnoreCase);
         }
 
         private static string ItemId(Game::play.day.booth.Paper paper)
@@ -613,6 +804,7 @@ namespace PapersPleaseIntegration.Patches
                 case "IdentityRecord": return "identity record";
                 case "Fingerprints":
                 case "Fingerprint": return "fingerprints";
+                case "BrothelHelp": return "note";
                 case "BizCard":
                 case "BusinessCard": return "business card";
             }
@@ -632,10 +824,12 @@ namespace PapersPleaseIntegration.Patches
         public static void Start(Game::play.day.booth.Booth booth, Game::play.day.booth.Paper paper)
         {
             bool reusable = IsReusableInspection(paper);
+            bool isLateBrothelHelp = string.Equals(paper?.def?.id, "BrothelHelp",
+                StringComparison.OrdinalIgnoreCase);
             if (ActionSuspension.IsSuspended || paper?.deskItem == null ||
                 busyPapers.Contains(paper.Pointer) ||
                 (!reusable && handledPapers.Contains(paper.Pointer)) ||
-                GiveBackActionManager.IsAwaitingNextTraveler)
+                (GiveBackActionManager.IsAwaitingNextTraveler && !isLateBrothelHelp))
                 return;
 
             if (reusable)
@@ -651,6 +845,9 @@ namespace PapersPleaseIntegration.Patches
                     UnregisterAction(action);
                 handledPapers.Add(paper.Pointer);
             }
+
+            if (isLateBrothelHelp)
+                RememberBrothelHelpCounterPosition(booth);
 
             busyPapers.Add(paper.Pointer);
             if (MainThreadUtil.Instance == null)
@@ -826,6 +1023,14 @@ namespace PapersPleaseIntegration.Patches
                 var idCardTarget = new Game::app.vis.PointData(250, 195);
                 Plugin.Log.LogInfo($"Inspect IdCard: using observed target {idCardTarget.x},{idCardTarget.y}.");
                 return idCardTarget;
+            }
+            if (string.Equals(paper?.def?.id, "WorkPermit", StringComparison.OrdinalIgnoreCase))
+            {
+                // Latest manual WorkPermit drag ended at dragCurStagePos
+                // (496,251), which is the desired inspection placement.
+                var workPermitTarget = new Game::app.vis.PointData(496, 251);
+                Plugin.Log.LogInfo($"Inspect Work Permit: using observed target {workPermitTarget.x},{workPermitTarget.y}.");
+                return workPermitTarget;
             }
 
             try

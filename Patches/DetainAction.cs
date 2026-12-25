@@ -5,6 +5,7 @@ using HarmonyLib;
 using NeuroSdk.Actions;
 using NeuroSdk.Json;
 using NeuroSdk.Websocket;
+using UnityEngine;
 
 namespace PapersPleaseIntegration.Patches
 {
@@ -46,6 +47,79 @@ namespace PapersPleaseIntegration.Patches
         private static IntPtr observedTravelerPointer = IntPtr.Zero;
         private static bool detainRequested;
         private static IntPtr requestedTravelerPointer = IntPtr.Zero;
+        private static int detentionContextDayId = -1;
+        private static IntPtr detentionContextTravelerPointer = IntPtr.Zero;
+        private static bool detentionContextPending;
+        private static int detentionPendingDayId = -1;
+        private static IntPtr detentionPendingTravelerPointer = IntPtr.Zero;
+        private static bool detentionTravelerWasPresent;
+        private static double detentionPendingSince;
+        private static double detentionAbsentSince = -1;
+        private static int detentionPresenceState = -1;
+
+        [HarmonyPatch(typeof(Game::play.day.border.Border), "booth_onDetainStart")]
+        [HarmonyPostfix]
+        private static void TrackDetentionStart(Game::play.day.border.Border __instance,
+            bool __0)
+        {
+            var booth = __instance?.booth;
+            if (booth?.day == null)
+                return;
+
+            var traveler = GetTraveler(booth);
+            var travelerPointer = GetTravelerPointer(booth);
+            if (travelerPointer == IntPtr.Zero)
+                travelerPointer = booth.travelerEnt?.Pointer ?? IntPtr.Zero;
+
+            if (detentionContextPending && detentionPendingDayId == booth.day.id &&
+                detentionPendingTravelerPointer == travelerPointer)
+                return;
+            if (detentionContextPending)
+                SendPendingDetentionContext();
+
+            // This is only the start of the native detention sequence. Wait
+            // for the detainee to leave or for TravelerEnt to be cleared before
+            // reporting it, so the message follows the soldiers/dialogue.
+            detentionContextPending = true;
+            detentionPendingDayId = booth.day.id;
+            detentionPendingTravelerPointer = travelerPointer;
+            detentionPendingSince = Time.realtimeSinceStartup;
+            detentionAbsentSince = -1;
+            detentionTravelerWasPresent = IsTravelerPresent(booth);
+            detentionPresenceState = -1;
+            Plugin.Log.LogInfo(
+                $"Native detention start: day={booth.day.id}; resisting={__0}; " +
+                $"travelerPointer={travelerPointer}; detained={traveler?.detained}; " +
+                $"present={detentionTravelerWasPresent}.");
+            TrackDetentionPresence(booth);
+        }
+
+        [HarmonyPatch(typeof(Game::play.day.border.Border), "booth_onDetaineeLeaves")]
+        [HarmonyPostfix]
+        private static void TrackDetaineeLeaves(Game::play.day.border.Border __instance,
+            bool __0)
+        {
+            var booth = __instance?.booth;
+            if (booth?.day == null)
+                return;
+
+            // The native detainee-leave callback is authoritative and covers
+            // fast exits before the presence fallback can observe them.
+            if (!detentionContextPending)
+            {
+                if (detentionContextDayId == booth.day.id)
+                    return;
+                detentionContextPending = true;
+                detentionPendingDayId = booth.day.id;
+                detentionPendingTravelerPointer = GetTravelerPointer(booth);
+                detentionPendingSince = Time.realtimeSinceStartup;
+            }
+
+            Plugin.Log.LogInfo(
+                $"Native detainee leaves: day={booth.day.id}; resisting={__0}; " +
+                $"travelerPointer={detentionPendingTravelerPointer}.");
+            SendPendingDetentionContext();
+        }
 
         [HarmonyPatch(typeof(Game::play.day.booth.Booth), "update")]
         [HarmonyPostfix]
@@ -61,6 +135,8 @@ namespace PapersPleaseIntegration.Patches
                 Unregister();
                 return;
             }
+
+            TrackDetentionPresence(booth);
 
             int dayId = booth.day.id;
             IntPtr travelerPointer = GetTravelerPointer(booth);
@@ -174,6 +250,102 @@ namespace PapersPleaseIntegration.Patches
                 requestedTravelerPointer = IntPtr.Zero;
                 Plugin.Log.LogWarning($"Could not invoke the native Detain button: {ex}");
             }
+        }
+
+        private static bool IsTravelerPresent(Game::play.day.booth.Booth booth)
+        {
+            var entity = booth?.travelerEnt;
+            return entity != null && entity.visible && entity.traveler != null;
+        }
+
+        private static void TrackDetentionPresence(Game::play.day.booth.Booth booth)
+        {
+            if (!detentionContextPending || booth?.day == null ||
+                detentionPendingDayId != booth.day.id)
+                return;
+
+            var entity = booth.travelerEnt;
+            var entityTraveler = entity?.traveler;
+            bool present = entity != null && entity.visible && entityTraveler != null;
+            bool objectCleared = entity == null || entityTraveler == null;
+            int presenceState = present ? 1 : 0;
+            if (presenceState != detentionPresenceState)
+            {
+                detentionPresenceState = presenceState;
+                Plugin.Log.LogInfo(
+                    $"Detention presence: day={booth.day.id}; present={present}; " +
+                    $"entityVisible={entity?.visible}; entityTraveler={entityTraveler != null}; " +
+                    $"objectCleared={objectCleared}; wasPresent={detentionTravelerWasPresent}.");
+            }
+
+            var currentPointer = entityTraveler?.Pointer ?? GetTravelerPointer(booth);
+            if (currentPointer != IntPtr.Zero &&
+                detentionPendingTravelerPointer != IntPtr.Zero &&
+                currentPointer != detentionPendingTravelerPointer)
+            {
+                // A new traveller means the detained traveller's object has
+                // been replaced, even if no leave callback was observed.
+                SendPendingDetentionContext();
+                return;
+            }
+
+            if (present)
+            {
+                detentionTravelerWasPresent = true;
+                detentionAbsentSince = -1;
+                return;
+            }
+
+            // TravelerEnt.visible can briefly become false while the native
+            // detention animation is running. Only the fallback for an actual
+            // cleared/replaced traveller object may emit the context.
+            if (!objectCleared)
+            {
+                detentionAbsentSince = -1;
+                return;
+            }
+
+            double now = Time.realtimeSinceStartup;
+            if (detentionAbsentSince < 0)
+                detentionAbsentSince = now;
+
+            // Require a short stable clearance to avoid transient entity swaps.
+            if (detentionTravelerWasPresent && now - detentionAbsentSince >= 0.35f)
+            {
+                SendPendingDetentionContext();
+                return;
+            }
+
+            // If an unusual native transition clears the entity from the
+            // start, still eventually report the detention rather than losing it.
+            if (now - detentionPendingSince > 30f)
+                SendPendingDetentionContext();
+        }
+
+        private static void SendPendingDetentionContext()
+        {
+            if (!detentionContextPending)
+                return;
+
+            int dayId = detentionPendingDayId;
+            var travelerPointer = detentionPendingTravelerPointer;
+            if (travelerPointer != IntPtr.Zero &&
+                detentionContextDayId == dayId &&
+                detentionContextTravelerPointer == travelerPointer)
+            {
+                detentionContextPending = false;
+                return;
+            }
+
+            Plugin.Log.LogInfo(
+                $"Traveller detention context sent: day={dayId}; travelerPointer={travelerPointer}.");
+            NeuroContext.Support("Traveller was detained", false);
+            detentionContextDayId = dayId;
+            detentionContextTravelerPointer = travelerPointer;
+            detentionContextPending = false;
+            detentionTravelerWasPresent = false;
+            detentionAbsentSince = -1;
+            detentionPresenceState = -1;
         }
 
         private static Game::play.day.Traveler GetTraveler(Game::play.day.booth.Booth booth)
