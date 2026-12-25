@@ -33,9 +33,7 @@ namespace PapersPleaseIntegration.Patches
 
         protected override ExecutionResult Validate(ActionJData actionData)
         {
-            return DayEndMenuManager.CanToggle(line)
-                ? ExecutionResult.Success("Processing...")
-                : ExecutionResult.Failure("This expense choice is no longer available.");
+            return DayEndMenuManager.ValidateToggle(line);
         }
 
         protected override void Execute()
@@ -251,6 +249,51 @@ namespace PapersPleaseIntegration.Patches
             return sessionActive && forceActive && !actionBusy && !sleepRequested &&
                 activeBudget != null && line != null && IsToggleable(line) &&
                 ContainsLine(activeBudget, line);
+        }
+
+        internal static ExecutionResult ValidateToggle(
+            Game::play.night.ent.BudgetLineEnt line)
+        {
+            if (!CanToggle(line))
+                return ExecutionResult.Failure("This expense choice is no longer available.");
+
+            // A disabled optional line is still a valid force action. The
+            // native screen may have auto-deselected it because it is
+            // unaffordable, so report that instead of pretending the select
+            // succeeded. Deselecting an expense never needs more credits.
+            if (!line.get_enabled() && !HasCreditsFor(activeBudget, line))
+                return ExecutionResult.Failure(
+                    "Not enough credits for " + FriendlyLineName(line));
+
+            return ExecutionResult.Success("Processing...");
+        }
+
+        private static bool HasCreditsFor(Game::play.night.ent.BudgetEnt budget,
+            Game::play.night.ent.BudgetLineEnt line)
+        {
+            var model = budget?.family?.budget;
+            if (model == null || line?.budgetLine == null)
+                return true;
+
+            try
+            {
+                int available = model.get_total();
+                int cost = Math.Abs(line.budgetLine.cost);
+                bool nativeWillPay = model.willPay(line.budgetLine.name);
+                bool enoughByTotal = available >= cost;
+                Plugin.Log.LogInfo(
+                    $"Day-end affordability: {FriendlyLineName(line)}; available={available}; " +
+                    $"cost={cost}; nativeWillPay={nativeWillPay}.");
+                return nativeWillPay && enoughByTotal;
+            }
+            catch (Exception ex)
+            {
+                // Do not block a valid action merely because an optional
+                // native budget adaptor is unavailable.
+                Plugin.Log.LogWarning(
+                    $"Could not check day-end affordability for {FriendlyLineName(line)}: {ex}");
+                return true;
+            }
         }
 
         internal static void Toggle(Game::play.night.ent.BudgetLineEnt line)
@@ -488,8 +531,27 @@ namespace PapersPleaseIntegration.Patches
                     catch (Exception)
                     {
                     }
+                    string displayName = GetFamilyMemberDisplayName(member);
                     if (string.IsNullOrWhiteSpace(description))
-                        description = member.statusName;
+                        description = displayName;
+                    else
+                    {
+                        // getDescription() starts with an internal id such as
+                        // "wife" or "mil". Replace that prefix with the native
+                        // localized name while preserving the status text.
+                        int colon = description.IndexOf(':');
+                        string prefix = colon >= 0
+                            ? description.Substring(0, colon).Trim()
+                            : description.Trim();
+                        bool internalPrefix =
+                            string.Equals(prefix, member.id, StringComparison.OrdinalIgnoreCase) ||
+                            string.Equals(prefix, member.budgetName, StringComparison.OrdinalIgnoreCase) ||
+                            string.Equals(prefix, "mil", StringComparison.OrdinalIgnoreCase);
+                        if (internalPrefix && colon >= 0)
+                            description = displayName + description.Substring(colon);
+                        else if (internalPrefix)
+                            description = displayName;
+                    }
                     description = FormatMemberStatus(description);
                     if (!string.IsNullOrWhiteSpace(description))
                         statuses.Add(description);
@@ -620,6 +682,21 @@ namespace PapersPleaseIntegration.Patches
             if (trimmed.StartsWith("DAY ", StringComparison.OrdinalIgnoreCase))
                 return "End of DAY " + trimmed.Substring(4);
             return trimmed;
+        }
+
+        private static string GetFamilyMemberDisplayName(
+            Game::play.night.FamilyMember member)
+        {
+            if (member == null)
+                return null;
+
+            // Use the native localized fields for every family member.
+            // There is no hardcoded display-name fallback.
+            if (!string.IsNullOrWhiteSpace(member.statusName))
+                return member.statusName;
+            if (!string.IsNullOrWhiteSpace(member.messageName))
+                return member.messageName;
+            return member.id;
         }
 
         private static string FormatMemberStatus(string description)

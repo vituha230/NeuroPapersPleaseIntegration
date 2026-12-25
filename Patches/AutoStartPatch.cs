@@ -157,8 +157,11 @@ namespace PapersPleaseIntegration.Patches
         private static Game::play.screen.LoadButton FindContinueGame(Game::play.screen.LoadScreen screen)
         {
             Game::play.screen.LoadButton latestSave = null;
+            Game::play.screen.LoadButton debugSave = null;
             Game::play.screen.LoadButton newGame = null;
             int latestDay = -1;
+            int requestedDay = Plugin.debug_start_day;
+            var availableDays = new System.Collections.Generic.List<int>();
 
             for (int i = 0; i < screen.loadButtons.length; i++)
             {
@@ -174,6 +177,12 @@ namespace PapersPleaseIntegration.Patches
                     continue;
                 }
 
+                availableDays.Add(header.day);
+                if (requestedDay > 0 && header.day == requestedDay &&
+                    (debugSave == null ||
+                     (loadButton.saveNode.latest && !debugSave.saveNode.latest)))
+                    debugSave = loadButton;
+
                 bool isLatest = loadButton.saveNode.latest;
                 bool betterLatest = latestSave == null ||
                     header.day > latestDay ||
@@ -186,8 +195,20 @@ namespace PapersPleaseIntegration.Patches
                 }
             }
 
+            if (debugSave != null)
+            {
+                Plugin.Log.LogInfo(
+                    $"Debug start day {requestedDay}: selecting save {debugSave.saveNode.header.id} " +
+                    $"instead of latest day {latestDay}; available days={string.Join(",", availableDays)}.");
+                return debugSave;
+            }
+
             if (latestSave != null)
             {
+                if (requestedDay > 0)
+                    Plugin.Log.LogWarning(
+                        $"Debug start day {requestedDay} was not found; available days={string.Join(",", availableDays)}. " +
+                        $"Continuing latest save day {latestDay}.");
                 Plugin.Log.LogInfo(
                     $"Continuing save {latestSave.saveNode.header.id}, day {latestDay}.");
                 return latestSave;
