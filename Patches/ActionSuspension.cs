@@ -69,6 +69,7 @@ namespace PapersPleaseIntegration.Patches
             GiveBackActionManager.Suspend();
             StartDayActionManager.Suspend();
             ClockActionManager.Suspend();
+            SpeechLogActionManager.Suspend();
             RulebookActionManager.Suspend();
             InspectionModeManager.Suspend();
             Plugin.Log.LogInfo("Suspended normal player actions while a forced session, border event, or day-end screen is active.");
