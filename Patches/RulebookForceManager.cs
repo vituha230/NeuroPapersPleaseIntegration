@@ -59,13 +59,15 @@ namespace PapersPleaseIntegration.Patches
         private static string activePageId;
         private static bool sessionActive;
         private static bool closeRequested;
+        private static bool inspectionRequested;
         private static int choiceGeneration;
+        private const string InspectionLink = "#mod-inspection-mode";
 
         [HarmonyPatch(typeof(Game::play.day.booth.Booth), "update")]
         [HarmonyPostfix]
         private static void TrackRulebookPage(Game::play.day.booth.Booth __instance)
         {
-            if (!sessionActive)
+            if (!sessionActive || inspectionRequested)
                 return;
 
             try
@@ -129,6 +131,8 @@ namespace PapersPleaseIntegration.Patches
             {
                 if (rules.get_pageId() != pageId)
                     return false;
+                if (link == InspectionLink)
+                    return IsInspectionPage(pageId);
                 return link == null || FindButtonVisual(rules, link) != null;
             }
             catch (Exception)
@@ -143,6 +147,12 @@ namespace PapersPleaseIntegration.Patches
             if (!CanChoose(rules, pageId, link))
             {
                 Plugin.Log.LogWarning("Rulebook choice ignored because the page or choice is no longer active.");
+                return;
+            }
+
+            if (link == InspectionLink)
+            {
+                BeginInspectionFromRulebook(rules);
                 return;
             }
 
@@ -237,6 +247,11 @@ namespace PapersPleaseIntegration.Patches
 
                 currentWindow = ActionWindow.Create(windowHost);
                 AddNavigationChoices(currentWindow, activeRules, pageId);
+                if (IsInspectionPage(pageId))
+                {
+                    currentWindow.AddAction(new RulebookChoiceAction(activeRules,
+                        pageId, "Inspection mode", InspectionLink));
+                }
                 currentWindow.AddAction(new RulebookChoiceAction(activeRules, pageId,
                     "Close book", null));
 
@@ -343,6 +358,50 @@ namespace PapersPleaseIntegration.Patches
             }
         }
 
+        private static bool IsInspectionPage(string pageId)
+        {
+            return pageId == "basic" ||
+                (!string.IsNullOrEmpty(pageId) &&
+                 pageId.StartsWith("region-", StringComparison.OrdinalIgnoreCase));
+        }
+
+        private static void BeginInspectionFromRulebook(
+            Game::play.day.booth.Paper rules)
+        {
+            var booth = activeBooth;
+            if (booth == null)
+            {
+                EndSession();
+                return;
+            }
+
+            // Keep the book in the inspection area. Only the rulebook force
+            // ends; the native book remains available for inspection facts.
+            inspectionRequested = true;
+            Plugin.Log.LogInfo("Rulebook Inspection mode: leaving the book open and starting inspection mode.");
+            choiceGeneration++;
+            int generation = choiceGeneration;
+            EnsureCoroutineHost();
+            MainThreadUtil.Instance.StartCoroutine(
+                FinishInspectionTransition(booth, rules, generation));
+        }
+
+        private static IEnumerator FinishInspectionTransition(
+            Game::play.day.booth.Booth booth,
+            Game::play.day.booth.Paper rules, int generation)
+        {
+            // Let ActionWindowResponse finish the choice before opening the
+            // inspection UI, while leaving the book drawn in place.
+            yield return new WaitForSecondsRealtime(0.5f);
+            if (generation != choiceGeneration || !sessionActive ||
+                !inspectionRequested || activeBooth == null ||
+                activeBooth.Pointer != booth.Pointer)
+                yield break;
+
+            EndSession();
+            InspectionModeManager.StartFromRulebook(booth, rules);
+        }
+
         private static void ScheduleAfterChoice(Game::play.day.booth.Paper rules,
             string pageId)
         {
@@ -404,6 +463,7 @@ namespace PapersPleaseIntegration.Patches
         {
             sessionActive = false;
             closeRequested = false;
+            inspectionRequested = false;
             choiceGeneration++;
             EndCurrentWindow();
             activeBooth = null;

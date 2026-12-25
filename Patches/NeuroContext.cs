@@ -159,6 +159,17 @@ namespace PapersPleaseIntegration.Patches
                 parts.Add($"{FriendlyField(field)}: {text}");
             }
 
+            if (string.Equals(paper.def.id, "Passport", StringComparison.OrdinalIgnoreCase))
+            {
+                string country = paper.def?.nation;
+                if (string.IsNullOrWhiteSpace(country))
+                    country = env?.traveler?.nationality;
+                if (string.IsNullOrWhiteSpace(country))
+                    country = booth.travelerEnt?.traveler?.nationality;
+                if (!string.IsNullOrWhiteSpace(country))
+                    parts.Insert(0, $"Country: {country}");
+            }
+
             if (parts.Count > 0)
                 Send(paper.def.id, string.Join("\n", parts));
         }

@@ -131,6 +131,7 @@ namespace PapersPleaseIntegration.Patches
         private static GameObject windowHost;
         private static Game::play.day.booth.Booth activeBooth;
         private static Game::play.day.booth.InspectUi activeUi;
+        private static Game::play.day.booth.Paper rulebook;
         private static bool sessionActive;
         private static bool choiceBusy;
         private static bool decisionActive;
@@ -255,13 +256,63 @@ namespace PapersPleaseIntegration.Patches
 
         internal static void Start(Game::play.day.booth.Booth booth)
         {
+            StartInternal(booth, false);
+        }
+
+        private static void StartInternal(Game::play.day.booth.Booth booth,
+            bool preserveRulebook)
+        {
             if (!CanStart(booth))
                 return;
 
+            if (!preserveRulebook)
+                rulebook = null;
             startBusy = true;
             UnregisterAction();
             EnsureCoroutineHost();
             MainThreadUtil.Instance.StartCoroutine(PressOpenButton(booth));
+        }
+
+        internal static void StartFromRulebook(Game::play.day.booth.Booth booth,
+            Game::play.day.booth.Paper rules)
+        {
+            if (booth?.inspectUi == null || rules == null ||
+                sessionActive || startBusy)
+                return;
+
+            rulebook = rules;
+            EnsureCoroutineHost();
+            MainThreadUtil.Instance.StartCoroutine(
+                StartFromRulebookAfterDelay(booth));
+        }
+
+        private static IEnumerator StartFromRulebookAfterDelay(
+            Game::play.day.booth.Booth booth)
+        {
+            yield return new WaitForSecondsRealtime(0.25f);
+            if (sessionActive || startBusy || ActionSuspension.IsSuspended ||
+                booth?.inspectUi == null)
+            {
+                rulebook = null;
+                Plugin.Log.LogWarning("Rulebook Inspection mode handoff could not start because another session is active.");
+                yield break;
+            }
+
+            if (booth.inspectUi.get_open())
+            {
+                // The rulebook may already have opened the native inspection
+                // UI. Reuse that UI and run the usual forced comparison flow.
+                Begin(booth);
+                yield break;
+            }
+
+            if (!CanStart(booth))
+            {
+                rulebook = null;
+                Plugin.Log.LogWarning("Rulebook Inspection mode handoff could not find the native inspect button.");
+                yield break;
+            }
+            StartInternal(booth, true);
         }
 
         private static IEnumerator PressOpenButton(Game::play.day.booth.Booth booth)
@@ -363,6 +414,18 @@ namespace PapersPleaseIntegration.Patches
             if (!IsCurrent(generation))
                 yield break;
 
+            if (rulebook != null)
+            {
+                try
+                {
+                    activeUi.carouselInspectLense?.syncInspectablesWithInspectUi();
+                }
+                catch (Exception ex)
+                {
+                    Plugin.Log.LogWarning($"Could not sync rulebook inspectables: {ex.Message}");
+                }
+            }
+
             sessionItems.AddRange(GetAvailableItems(activeBooth, activeUi));
             if (sessionItems.Count < 2)
             {
@@ -384,23 +447,21 @@ namespace PapersPleaseIntegration.Patches
             var items = new List<InspectionItem>();
             var keys = new HashSet<string>();
             var names = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            var inspectables = booth?.getAllVisibleInspectables(null);
-            if (inspectables == null)
-                return items;
 
-            for (int i = 0; i < inspectables.length; i++)
+            void AddInspectable(Il2CppObjectBase value)
             {
+                if (value == null)
+                    return;
                 try
                 {
-                    var inspectable = ((Il2CppObjectBase)inspectables[i])
-                        .Cast<Game::play.day.booth.Inspectable>();
+                    var inspectable = value.Cast<Game::play.day.booth.Inspectable>();
                     if (inspectable == null || !inspectable.selectable ||
                         string.IsNullOrWhiteSpace(inspectable.factPath))
-                        continue;
+                        return;
 
                     string key = ItemKey(inspectable);
                     if (!keys.Add(key))
-                        continue;
+                        return;
 
                     string baseName = FriendlyItemName(inspectable.factPath);
                     string name = baseName;
@@ -416,7 +477,30 @@ namespace PapersPleaseIntegration.Patches
                 }
             }
 
-            Plugin.Log.LogInfo($"Inspection mode found {items.Count} selectable items; uiOpen={ui?.get_open()}.");
+            var inspectables = booth?.getAllVisibleInspectables(null);
+            if (inspectables != null)
+            {
+                for (int i = 0; i < inspectables.length; i++)
+                    AddInspectable(inspectables[i]);
+            }
+            int boothItemCount = items.Count;
+
+            try
+            {
+                var bookPosition = rulebook?.get_mountPos() ?? rulebook?.deskItem?.worldPos();
+                var bookInspectables = rulebook?.getInspectables(bookPosition);
+                if (bookInspectables != null)
+                {
+                    for (int i = 0; i < bookInspectables.length; i++)
+                        AddInspectable(bookInspectables[i]);
+                }
+            }
+            catch (Exception ex)
+            {
+                Plugin.Log.LogWarning($"Could not read rulebook inspectables: {ex.Message}");
+            }
+
+            Plugin.Log.LogInfo($"Inspection mode found {items.Count} selectable items (booth={boothItemCount}, book={items.Count - boothItemCount}); uiOpen={ui?.get_open()}; bookPage={rulebook?.get_pageId()}.");
             return items;
         }
 
@@ -595,16 +679,22 @@ namespace PapersPleaseIntegration.Patches
 
                 var relationship = activeUi.getSelectedInspectableFactRelationship();
                 bool disagrees = relationship == Game::data.FactRelationship.DISAGREE;
+                bool interrogateVisible = activeUi.get_isInterrogateButtonVisible();
+                // Discrepancy text can contain instructions or other overlay
+                // text even when the comparison agrees. Only the native
+                // relationship or the native interrogation button confirms a
+                // discrepancy for the decision force.
+                bool discrepancyDetected = disagrees || interrogateVisible;
                 string discrepancy = activeUi.diagram?.get_discrepancyText();
                 if (!string.IsNullOrWhiteSpace(discrepancy))
-                    return new InspectionComparison(discrepancy, true);
+                    return new InspectionComparison(discrepancy, discrepancyDetected);
 
                 string discrepancyField = activeUi.diagram?.discrepancyTextField?.text;
                 if (!string.IsNullOrWhiteSpace(discrepancyField))
-                    return new InspectionComparison(discrepancyField, true);
+                    return new InspectionComparison(discrepancyField, discrepancyDetected);
 
                 string expirationResult = GetExpirationResult();
-                if (disagrees)
+                if (discrepancyDetected)
                 {
                     if (expirationResult != null &&
                         expirationResult.IndexOf("has expired",
@@ -616,9 +706,9 @@ namespace PapersPleaseIntegration.Patches
 
                 if (expirationResult != null)
                 {
-                    bool expired = expirationResult.IndexOf("has expired",
-                        StringComparison.OrdinalIgnoreCase) >= 0;
-                    return new InspectionComparison(expirationResult, expired);
+                    // The expiration fallback can explain the result, but it
+                    // must not create an interrogation force by itself.
+                    return new InspectionComparison(expirationResult, false);
                 }
 
                 if (relationship == null ||
@@ -755,10 +845,16 @@ namespace PapersPleaseIntegration.Patches
                 ClickInterrogateButton(button);
                 Plugin.Log.LogInfo("Inspection interrogation invoked through the native INTERROGATE button.");
 
-                // Do not close the native UI from the mod. If the native
-                // callback did not close it, end only our forced session.
-                if (IsCurrent(generation))
-                    EndSession();
+                if (!IsCurrent(generation))
+                    yield break;
+
+                // The native interrogation/inspection UI owns completion.
+                // Keep the session and book alive until that UI closes; the
+                // set_open(false) tracker then ends the session and docks the
+                // rulebook. Do not force either one closed from the mod.
+                decisionActive = false;
+                decisionBusy = false;
+                choiceBusy = true;
             }
             catch (Exception ex)
             {
@@ -871,6 +967,7 @@ namespace PapersPleaseIntegration.Patches
             if (!sessionActive && currentWindow == null)
                 return;
 
+            var rulebookToClose = rulebook;
             sessionActive = false;
             choiceBusy = false;
             choiceGeneration++;
@@ -884,8 +981,34 @@ namespace PapersPleaseIntegration.Patches
             EndCurrentWindow();
             activeBooth = null;
             activeUi = null;
+            rulebook = null;
+            CloseRulebookAfterInspection(rulebookToClose);
             ActionSuspension.Resume();
             Plugin.Log.LogInfo("Inspection mode session ended.");
+        }
+
+        private static void CloseRulebookAfterInspection(
+            Game::play.day.booth.Paper rules)
+        {
+            if (rules?.deskItem == null)
+                return;
+
+            try
+            {
+                if (rules.deskItem.get_hasDockPoint() == true)
+                {
+                    rules.deskItem.returnToDock();
+                    Plugin.Log.LogInfo("Inspection mode finished: returned the rulebook to its dock.");
+                }
+                else
+                {
+                    Plugin.Log.LogWarning("Inspection mode finished: the rulebook has no native dock point.");
+                }
+            }
+            catch (Exception ex)
+            {
+                Plugin.Log.LogWarning($"Could not close the rulebook after inspection: {ex.Message}");
+            }
         }
 
         private static void EndCurrentWindow()
