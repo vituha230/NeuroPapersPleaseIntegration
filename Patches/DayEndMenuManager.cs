@@ -501,16 +501,33 @@ namespace PapersPleaseIntegration.Patches
             var parts = new List<string>();
             AddPart(parts, FormatDayTitle(budget.dayTextField?.text));
 
-            if (budget.messageTextFields != null)
-            {
-                for (int i = 0; i < budget.messageTextFields.length; i++)
-                    AddPart(parts, ReadText(budget.messageTextFields.__get(i)));
-            }
+            AddMessages(parts, budget);
 
             AddFamily(parts, budget);
             AddBudgetLines(parts, budget);
             AddPart(parts, budget.budgetTotalTextField?.text);
             return string.Join("\n", parts);
+        }
+
+        private static void AddMessages(List<string> parts,
+            Game::play.night.ent.BudgetEnt budget)
+        {
+            // Native createMessageTexts renders Family.messages as
+            // RevealTextEnt objects. Prefer the rendered text, but use the
+            // native message list if the visual entries have not been created
+            // yet so the context never loses the day-end summary.
+            int visualCount = budget.messageTextFields?.length ?? 0;
+            int nativeCount = budget.family?.messages?.length ?? 0;
+            int count = Math.Max(visualCount, nativeCount);
+            for (int i = 0; i < count; i++)
+            {
+                string text = null;
+                if (i < visualCount)
+                    text = ReadText(budget.messageTextFields.__get(i));
+                if (string.IsNullOrWhiteSpace(text) && i < nativeCount)
+                    text = ReadText(budget.family.messages.__get(i));
+                AddPart(parts, text);
+            }
         }
 
         private static void AddFamily(List<string> parts,
@@ -784,7 +801,14 @@ namespace PapersPleaseIntegration.Patches
 
         private static string ReadText(object value)
         {
-            return TryCast<Game::app.vis.Text>(value, out var text) ? text?.text : null;
+            if (value is string text)
+                return text;
+            if (TryCast<Game::play.ui.RevealTextEnt>(value, out var reveal) &&
+                reveal != null)
+                return reveal.get_text();
+            return TryCast<Game::app.vis.Text>(value, out var label)
+                ? label?.text
+                : value?.ToString();
         }
 
         private static void AddPart(List<string> parts, string text)
