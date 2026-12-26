@@ -224,6 +224,7 @@ namespace PapersPleaseIntegration.Patches
 
             bool isPassport = string.Equals(paper.def.id, "Passport", StringComparison.OrdinalIgnoreCase);
             bool isPezpert = string.Equals(paper.def.id, "Pezpert", StringComparison.OrdinalIgnoreCase);
+            bool isIdSupplement = string.Equals(paper.def.id, "IdSupplement", StringComparison.OrdinalIgnoreCase);
             var parts = new List<string>();
             foreach (string path in paths)
             {
@@ -248,6 +249,12 @@ namespace PapersPleaseIntegration.Patches
                      string.Equals(field, "Fingerprint", StringComparison.OrdinalIgnoreCase)) &&
                     IsFingerprintMismatch(booth, paper, text))
                     text = "DOESNT MATCH";
+                if (isIdSupplement && string.Equals(field, "Description", StringComparison.OrdinalIgnoreCase))
+                {
+                    string hint = GetIdSupplementDescriptionHint(env, path, text);
+                    if (!string.IsNullOrWhiteSpace(hint))
+                        text = $"{text} ({hint})";
+                }
                 parts.Add($"{FriendlyField(field)}: {text}");
             }
 
@@ -282,6 +289,50 @@ namespace PapersPleaseIntegration.Patches
                     category = investigatorName;
                 Send(category, string.Join("\n", parts));
             }
+        }
+
+        private static string GetIdSupplementDescriptionHint(
+            Game::play.day.BoothEnv env, string path, string documentText)
+        {
+            if (env == null)
+                return null;
+
+            try
+            {
+                // The native error system tracks invalid fact paths. In
+                // particular, a wrong IdSupplement description is represented
+                // here without requiring the player to compare face images.
+                bool valid = env.isValid(path);
+                string invalidPath = env.findInvalidFactPath(path);
+                string travelerDescription = env.traveler?.getDescription();
+                Plugin.Log.LogInfo(
+                    $"IdSupplement description validity: path={path}; valid={valid}; " +
+                    $"invalidPath={invalidPath}; travelerDescription={travelerDescription}");
+                return valid ? "VALID" : "DOESNT MATCH";
+            }
+            catch (Exception ex)
+            {
+                Plugin.Log.LogWarning($"Could not read native IdSupplement description validity: {ex.Message}");
+            }
+
+            // Fallback for an unavailable native validity API: compare the
+            // document's localized trait with the traveller's native trait.
+            try
+            {
+                string travelerDescription = env.traveler?.getDescription();
+                if (!string.IsNullOrWhiteSpace(travelerDescription) &&
+                    !string.IsNullOrWhiteSpace(documentText))
+                {
+                    bool matches = string.Equals(documentText.Trim(), travelerDescription.Trim(),
+                        StringComparison.OrdinalIgnoreCase);
+                    return matches ? "VALID" : "DOESNT MATCH";
+                }
+            }
+            catch (Exception ex)
+            {
+                Plugin.Log.LogWarning($"Could not compare IdSupplement description with traveller: {ex.Message}");
+            }
+            return null;
         }
 
         private static string GetEzicNoteMessage(Game::play.day.booth.Booth booth,
