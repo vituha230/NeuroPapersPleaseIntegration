@@ -116,6 +116,12 @@ namespace PapersPleaseIntegration.Patches
         public static void Document(Game::play.day.booth.Booth booth,
             Game::play.day.booth.Paper paper)
         {
+            if (EzicCodeKeyActionManager.IsEzicCodeKeyPaper(paper))
+            {
+                Support("Ezic Code Key", false);
+                return;
+            }
+
             if (EzicActionManager.IsEzicGridPaper(paper))
             {
                 Support("Looks like some kind of code...", false);

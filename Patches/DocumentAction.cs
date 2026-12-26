@@ -45,6 +45,8 @@ namespace PapersPleaseIntegration.Patches
         {
             if (string.IsNullOrWhiteSpace(id))
                 return "document";
+            if (EzicCodeKeyActionManager.IsEzicCodeKeyId(id))
+                return "Ezic Code Key";
             if (EzicActionManager.IsSpyDocsFakeId(id))
                 return "fake spy docs";
             if (EzicActionManager.IsSpyDocsId(id))
@@ -496,8 +498,10 @@ namespace PapersPleaseIntegration.Patches
                     bool isEzic = EzicActionManager.IsEzicPaper(paper);
                     bool isSpyDocs = EzicActionManager.IsSpyDocsPaper(paper);
                     bool isPlaque = PlaqueActionManager.IsPlaquePaper(paper);
+                    bool isEzicCodeKey = EzicCodeKeyActionManager.IsEzicCodeKeyPaper(paper);
                     bool includeThis = !isHint && !isCitation && !isFingerprintBlank && !isIdentityRecord &&
-                        (isPlaque ? includeAdditional :
+                        (isEzicCodeKey ? includeAdditional :
+                         isPlaque ? includeAdditional :
                          isSpyDocs ? includeAdditional :
                          isEzic ? includeEzic :
                          (paper.def?.fromTraveler == true || paper.def?.id == "Passport" ||
@@ -821,7 +825,7 @@ namespace PapersPleaseIntegration.Patches
             }
         }
 
-        private static bool WasPresentAtDayStart(
+        internal static bool WasPresentAtDayStart(
             Game::play.day.booth.Booth booth, Game::play.day.booth.Paper paper)
         {
             if (paper == null)
@@ -846,6 +850,7 @@ namespace PapersPleaseIntegration.Patches
         {
             return paper.def?.fromTraveler == true || paper.def?.id == "Passport" ||
                 EzicActionManager.IsEzicPaper(paper) || EzicActionManager.IsSpyDocsPaper(paper) ||
+                EzicCodeKeyActionManager.IsEzicCodeKeyPaper(paper) ||
                 PlaqueActionManager.IsPlaquePaper(paper) ||
                 string.Equals(paper.def?.id, "Pezpert", StringComparison.OrdinalIgnoreCase) ||
                 string.Equals(paper.def?.id, "VisaSlip", StringComparison.OrdinalIgnoreCase) ||
@@ -1011,6 +1016,8 @@ namespace PapersPleaseIntegration.Patches
         private static string ArrivalDocumentName(Game::play.day.booth.Paper paper)
         {
             string id = paper.def?.id;
+            if (EzicCodeKeyActionManager.IsEzicCodeKeyId(id))
+                return "Ezic Code Key";
             if (PlaqueActionManager.IsPlaqueId(id))
                 return "plaque";
             if (EzicActionManager.IsEzicNoteId(id))
@@ -1056,7 +1063,8 @@ namespace PapersPleaseIntegration.Patches
         {
             // Spy documents and plaques have dedicated actions; never fall
             // back to the generic document inspection action for them.
-            if (EzicActionManager.IsSpyDocsPaper(paper) || PlaqueActionManager.IsPlaquePaper(paper))
+            if (EzicCodeKeyActionManager.IsEzicCodeKeyPaper(paper) ||
+                EzicActionManager.IsSpyDocsPaper(paper) || PlaqueActionManager.IsPlaquePaper(paper))
                 return;
             bool reusable = IsReusableInspection(paper);
             bool isLateBrothelHelp = string.Equals(paper?.def?.id, "BrothelHelp",

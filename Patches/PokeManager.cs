@@ -32,6 +32,8 @@ namespace PapersPleaseIntegration.Patches
         private static bool timeoutOverrideNextCalled;
         private static int guardDialogueDayId = -1;
         private static bool guardDialogueActive;
+        private static int officerDialogueDayId = -1;
+        private static bool officerDialogueActive;
 
         [HarmonyPatch(typeof(Game::play.day.border.Border), "update")]
         [HarmonyPostfix]
@@ -45,18 +47,23 @@ namespace PapersPleaseIntegration.Patches
                     guardDialogueActive = false;
                     guardDialogueDayId = -1;
                 }
+                if (officerDialogueDayId >= 0 && officerDialogueDayId != dayId)
+                {
+                    officerDialogueActive = false;
+                    officerDialogueDayId = -1;
+                }
                 trackedDayId = dayId;
                 ResetTimeout();
             }
 
             bool suspended = ActionSuspension.IsSuspended;
             bool dayActive = IsDayActive(dayId);
-            bool guardDialogue = IsGuardDialogueActive(dayId);
+            bool dialogueSuspended = IsDialogueActive(dayId);
             bool nextCalled = dayId >= 0 && StartDayActionManager.IsNextTravellerCalled(dayId);
-            bool naturalAvailable = dayId >= 0 && !suspended && !guardDialogue &&
+            bool naturalAvailable = dayId >= 0 && !suspended && !dialogueSuspended &&
                 ShouldPokeNatural(dayId);
 
-            if (suspended || !dayActive || naturalAvailable || guardDialogue)
+            if (suspended || !dayActive || naturalAvailable || dialogueSuspended)
             {
                 ResetTimeout();
             }
@@ -88,14 +95,24 @@ namespace PapersPleaseIntegration.Patches
             }
 
             bool timeoutAvailable = timeoutOverrideDayId == dayId && dayActive &&
-                !suspended && !guardDialogue;
-            Sync(dayId >= 0 && !suspended && !guardDialogue &&
+                !suspended && !dialogueSuspended;
+            Sync(dayId >= 0 && !suspended && !dialogueSuspended &&
                 (naturalAvailable || timeoutAvailable), dayId);
+        }
+
+        private static bool IsDialogueActive(int dayId)
+        {
+            return IsGuardDialogueActive(dayId) || IsOfficerDialogueActive(dayId);
         }
 
         private static bool IsGuardDialogueActive(int dayId)
         {
             return guardDialogueActive && guardDialogueDayId == dayId;
+        }
+
+        private static bool IsOfficerDialogueActive(int dayId)
+        {
+            return officerDialogueActive && officerDialogueDayId == dayId;
         }
 
         internal static void SetGuardDialogueActive(int dayId, bool active)
@@ -121,6 +138,33 @@ namespace PapersPleaseIntegration.Patches
                 return;
 
             Plugin.Log.LogInfo($"Guard dialogue poke state: day={dayId}; active={active}.");
+            if (active || wasActive)
+                Sync(false, dayId);
+        }
+
+        internal static void SetOfficerDialogueActive(int dayId, bool active)
+        {
+            if (dayId < 0)
+                active = false;
+
+            bool wasActive = officerDialogueActive;
+            int previousDayId = officerDialogueDayId;
+            bool changed = active ? (!wasActive || previousDayId != dayId) : wasActive;
+            if (active)
+            {
+                officerDialogueDayId = dayId;
+                officerDialogueActive = true;
+            }
+            else
+            {
+                officerDialogueActive = false;
+                officerDialogueDayId = -1;
+            }
+
+            if (!changed)
+                return;
+
+            Plugin.Log.LogInfo($"Officer dialogue poke state: day={dayId}; active={active}.");
             if (active || wasActive)
                 Sync(false, dayId);
         }
@@ -206,7 +250,7 @@ namespace PapersPleaseIntegration.Patches
 
         private static bool ShouldPoke(int dayId)
         {
-            if (IsGuardDialogueActive(dayId))
+            if (IsDialogueActive(dayId))
                 return false;
 
             // Rulebook, inspection, day-end, and border-event forces all use
@@ -225,7 +269,7 @@ namespace PapersPleaseIntegration.Patches
 
         private static bool ShouldPokeNatural(int dayId)
         {
-            if (dayId < 0 || IsGuardDialogueActive(dayId))
+            if (dayId < 0 || IsDialogueActive(dayId))
                 return false;
 
             if (StartDayActionManager.IsInitialStartDayActionAvailable(dayId))

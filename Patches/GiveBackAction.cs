@@ -106,7 +106,8 @@ namespace PapersPleaseIntegration.Patches
             {
                 if (!awaitingNextTraveler &&
                     (noDocumentTraveller || SpeechContextPatch.IsPrisonGuardArrival(booth) ||
-                     SpeechContextPatch.IsOfficerArrival(booth)))
+                     SpeechContextPatch.IsOfficerArrival(booth) ||
+                     SpeechContextPatch.IsEzicAgentArrival(booth)))
                     CompleteNoDocumentTraveler(booth, leaveDirection);
                 return;
             }
@@ -739,7 +740,8 @@ namespace PapersPleaseIntegration.Patches
                         StringComparison.OrdinalIgnoreCase) ||
                         string.Equals(paperId, "IdentityRecord", StringComparison.OrdinalIgnoreCase);
                     bool plaquePaper = PlaqueActionManager.IsPlaquePaper(paper);
-                    if (!fingerprintPaper && !plaquePaper &&
+                    bool codeKeyPaper = EzicCodeKeyActionManager.IsEzicCodeKeyPaper(paper);
+                    if (!fingerprintPaper && !plaquePaper && !codeKeyPaper &&
                         (paper.def?.fromTraveler == true || StampActionManager.IsVisaDocument(paper)))
                         documents.Add(paper);
                 }

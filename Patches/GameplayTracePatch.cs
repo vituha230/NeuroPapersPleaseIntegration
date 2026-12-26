@@ -112,23 +112,42 @@ namespace PapersPleaseIntegration.Patches
         [HarmonyPrefix]
         private static void StartDrag(Game::play.day.booth.DeskItem __instance, Game::app.vis.PointData __0)
         {
-            Plugin.Log.LogInfo($"GAMEPLAY DRAG START: id={__instance.id}; x={__0?.x}; y={__0?.y}");
+            Plugin.Log.LogInfo(
+                $"GAMEPLAY DRAG START: id={__instance.id}; " +
+                $"itemPos={Point(__instance.pos)}; itemWorld={Point(__instance.worldPos())}; " +
+                $"itemCenter={Point(__instance.autoUnclippedCenter())}; pointer={Point(__0)}; " +
+                $"dragStartOffset={Point(__instance.dragStartOffset)}; " +
+                $"dragStartStagePos={Point(__instance.dragStartStagePos)}");
         }
 
         [HarmonyPatch(typeof(Game::play.day.booth.DeskItem), "updateCustomDrag")]
-        [HarmonyPrefix]
+        [HarmonyPostfix]
         private static void UpdateDrag(Game::play.day.booth.DeskItem __instance, double __0)
         {
             if (++dragUpdates % 10 != 0)
                 return;
-            Plugin.Log.LogInfo($"GAMEPLAY DRAG UPDATE: id={__instance.id}; value={__0}; dragging={__instance.dragging}; x={__instance.dragCurStagePos?.x}; y={__instance.dragCurStagePos?.y}");
+            Plugin.Log.LogInfo(
+                $"GAMEPLAY DRAG UPDATE: id={__instance.id}; value={__0}; dragging={__instance.dragging}; " +
+                $"itemPos={Point(__instance.pos)}; itemWorld={Point(__instance.worldPos())}; " +
+                $"itemCenter={Point(__instance.autoUnclippedCenter())}; " +
+                $"dragCurStagePos={Point(__instance.dragCurStagePos)}");
         }
 
         [HarmonyPatch(typeof(Game::play.day.booth.DeskItem), "endCustomDrag")]
-        [HarmonyPrefix]
+        [HarmonyPostfix]
         private static void EndDrag(Game::play.day.booth.DeskItem __instance)
         {
-            Plugin.Log.LogInfo($"GAMEPLAY DRAG END: id={__instance.id}; placement={__instance.placement}; state={__instance.state}; x={__instance.dragCurStagePos?.x}; y={__instance.dragCurStagePos?.y}");
+            Plugin.Log.LogInfo(
+                $"GAMEPLAY DRAG END: id={__instance.id}; placement={__instance.placement}; " +
+                $"state={__instance.state}; itemPos={Point(__instance.pos)}; " +
+                $"itemWorld={Point(__instance.worldPos())}; " +
+                $"itemCenter={Point(__instance.autoUnclippedCenter())}; " +
+                $"dragCurStagePos={Point(__instance.dragCurStagePos)}");
+        }
+
+        private static string Point(Game::app.vis.PointData point)
+        {
+            return point == null ? "null" : $"{point.x},{point.y}";
         }
 
         [HarmonyPatch(typeof(Game::play.day.booth.InspectUi), "selectInspectableAt")]

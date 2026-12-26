@@ -413,6 +413,8 @@ namespace PapersPleaseIntegration.Patches
                 item.state == Game::data.DeskItemState.NORMAL;
         }
 
+        internal static bool IsBusy => busy || ezicReturnBusy;
+
         internal static bool CanTurn(Game::play.day.booth.Booth booth,
             Game::play.day.booth.Paper paper)
         {
@@ -961,7 +963,14 @@ namespace PapersPleaseIntegration.Patches
             {
                 try
                 {
-                    return !IsSpyDocsPaper(paper) && paper?.deskItem != null &&
+                    // A grid that was already on the desk at day start is a
+                    // permanent booth item, not a traveller document to return.
+                    bool permanentDayStartGrid = IsEzicGridPaper(paper) &&
+                        DocumentActionManager.WasPresentAtDayStart(booth, paper);
+                    bool codeKeyReturnOwned = IsEzicGridPaper(paper) &&
+                        EzicCodeKeyActionManager.HasCodeKey(booth);
+                    return !IsSpyDocsPaper(paper) && !permanentDayStartGrid &&
+                        !codeKeyReturnOwned && paper?.deskItem != null &&
                         DocumentActionManager.IsPaperInInspectionZone(booth, paper);
                 }
                 catch (Exception)

@@ -16,6 +16,7 @@ namespace PapersPleaseIntegration.Patches
         private static IntPtr speakerTravelerPointer = IntPtr.Zero;
         private static bool speakerIsPrisonGuard;
         private static bool speakerIsOfficer;
+        private static bool speakerIsEzicAgent;
         private static string prisonGuardName;
 
         [HarmonyPatch(typeof(Game::play.day.BoothEngine), "speak")]
@@ -45,12 +46,17 @@ namespace PapersPleaseIntegration.Patches
             speakerIsPrisonGuard = dayId >= 0 && IsPrisonGuard(__instance.day, traveler);
             speakerIsOfficer = !speakerIsPrisonGuard && dayId >= 0 &&
                 IsOfficer(__instance.day, traveler);
+            speakerIsEzicAgent = !speakerIsPrisonGuard && !speakerIsOfficer && dayId >= 0 &&
+                IsEzicAgent(__instance.day, traveler);
             prisonGuardName = null;
             PokeManager.SetGuardDialogueActive(dayId, speakerIsPrisonGuard);
+            PokeManager.SetOfficerDialogueActive(dayId, speakerIsOfficer);
             if (speakerIsPrisonGuard)
                 Plugin.Log.LogInfo($"Prison guard arrival: day={dayId}; specId={traveler?.specId}.");
             else if (speakerIsOfficer)
                 Plugin.Log.LogInfo($"Officer arrival: day={dayId}; specId={traveler?.specId}.");
+            else if (speakerIsEzicAgent)
+                Plugin.Log.LogInfo($"Ezic agent arrival: day={dayId}; specId={traveler?.specId}; special={traveler?.special}.");
         }
 
         internal static string GetDepartureSpeakerName(Game::play.day.booth.Booth booth)
@@ -63,6 +69,10 @@ namespace PapersPleaseIntegration.Patches
                 return string.IsNullOrWhiteSpace(prisonGuardName)
                     ? "Military Person"
                     : prisonGuardName;
+            var traveler = booth.engine?.env?.traveler ?? booth.travelerEnt?.traveler;
+            if ((speakerDayId == booth.day.id && speakerIsEzicAgent) ||
+                (traveler != null && IsEzicAgent(booth.day, traveler)))
+                return "Ezic Agent";
             return "Traveller";
         }
 
@@ -78,6 +88,16 @@ namespace PapersPleaseIntegration.Patches
                 speakerIsOfficer;
         }
 
+        internal static bool IsEzicAgentArrival(Game::play.day.booth.Booth booth)
+        {
+            if (booth?.day == null)
+                return false;
+            if (speakerDayId == booth.day.id && speakerIsEzicAgent)
+                return true;
+            var traveler = booth.engine?.env?.traveler ?? booth.travelerEnt?.traveler;
+            return traveler != null && IsEzicAgent(booth.day, traveler);
+        }
+
         internal static string GetArrivalSpeakerName(Game::play.day.booth.Booth booth)
         {
             if (booth?.day == null)
@@ -87,13 +107,19 @@ namespace PapersPleaseIntegration.Patches
             if ((speakerDayId == booth.day.id && speakerIsOfficer) ||
                 (traveler != null && IsOfficer(booth.day, traveler)))
                 return "Officer";
+            if ((speakerDayId == booth.day.id && speakerIsEzicAgent) ||
+                (traveler != null && IsEzicAgent(booth.day, traveler)))
+                return "Ezic Agent";
             return "Traveller";
         }
 
         internal static void NotifyTravelerLeft(Game::play.day.booth.Booth booth)
         {
             if (booth?.day != null)
+            {
                 PokeManager.SetGuardDialogueActive(booth.day.id, false);
+                PokeManager.SetOfficerDialogueActive(booth.day.id, false);
+            }
         }
 
         [HarmonyPatch(typeof(Game::play.day.border.Border), "outerBoothButton_onClick")]
@@ -166,7 +192,10 @@ namespace PapersPleaseIntegration.Patches
                 speakerTravelerPointer = travelerPointer;
                 speakerIsPrisonGuard = false;
                 speakerIsOfficer = false;
+                speakerIsEzicAgent = false;
                 prisonGuardName = null;
+                PokeManager.SetGuardDialogueActive(dayId, false);
+                PokeManager.SetOfficerDialogueActive(dayId, false);
             }
             else if (travelerPointer != IntPtr.Zero)
             {
@@ -190,10 +219,21 @@ namespace PapersPleaseIntegration.Patches
                     Plugin.Log.LogInfo(
                         $"Officer speech detected: day={dayId}; specId={traveler?.specId}.");
                 speakerIsOfficer = true;
+                PokeManager.SetOfficerDialogueActive(dayId, true);
+            }
+
+            if (!speakerIsPrisonGuard && !speakerIsOfficer && IsEzicAgent(day, traveler))
+            {
+                if (!speakerIsEzicAgent)
+                    Plugin.Log.LogInfo(
+                        $"Ezic agent speech detected: day={dayId}; specId={traveler?.specId}; special={traveler?.special}.");
+                speakerIsEzicAgent = true;
             }
 
             if (speakerIsOfficer)
                 return "Officer";
+            if (speakerIsEzicAgent)
+                return "Ezic Agent";
             if (!speakerIsPrisonGuard)
                 return "Traveller";
 
@@ -231,6 +271,31 @@ namespace PapersPleaseIntegration.Patches
             catch (Exception ex)
             {
                 Plugin.Log.LogWarning($"Could not inspect native prison-guard state: {ex.Message}");
+                return false;
+            }
+        }
+
+        private static bool IsEzicAgentId(string id)
+        {
+            return !string.IsNullOrWhiteSpace(id) &&
+                (id.StartsWith("EZIC_AGENT", StringComparison.OrdinalIgnoreCase) ||
+                 id.StartsWith("EZIC_HANDLER_PRE", StringComparison.OrdinalIgnoreCase));
+        }
+
+        private static bool IsEzicAgent(Game::play.day.Day day,
+            Game::play.day.Traveler traveler)
+        {
+            if (IsEzicAgentId(traveler?.specId) || IsEzicAgentId(traveler?.special))
+                return true;
+
+            try
+            {
+                string nextId = day?.getNextTravelerId();
+                return traveler == null && IsEzicAgentId(nextId);
+            }
+            catch (Exception ex)
+            {
+                Plugin.Log.LogWarning($"Could not inspect native Ezic-agent state: {ex.Message}");
                 return false;
             }
         }
