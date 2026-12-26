@@ -37,6 +37,7 @@ public class Plugin : BasePlugin
             "Skip automatic bulletin page turning and expose Start day immediately.").Value;
         Log.LogInfo($"Plugin {MyPluginInfo.PLUGIN_GUID} is loaded!");
 
+        Harmony.CreateAndPatchAll(typeof(Patches.ConnectionGreetingPatch));
         NeuroSdkSetup.Initialize("PapersPlease");
         Harmony.CreateAndPatchAll(typeof(Patches.AutoStartPatch));
         Harmony.CreateAndPatchAll(typeof(Patches.DayStartSequencePatch));
