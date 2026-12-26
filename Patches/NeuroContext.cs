@@ -116,8 +116,22 @@ namespace PapersPleaseIntegration.Patches
         public static void Document(Game::play.day.booth.Booth booth,
             Game::play.day.booth.Paper paper)
         {
+            if (EzicActionManager.IsEzicPaper(paper))
+            {
+                string ezicContext = EzicActionManager.GetInspectionContext(paper);
+                if (!string.IsNullOrWhiteSpace(ezicContext))
+                {
+                    Support(ezicContext, false);
+                    return;
+                }
+            }
+
             var env = paper.boothEnv ?? booth.engine?.env;
             bool isBrothelHelp = string.Equals(paper?.def?.id, "BrothelHelp",
+                StringComparison.OrdinalIgnoreCase);
+            bool isFingerprints = string.Equals(paper?.def?.id, "Fingerprints",
+                StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(paper?.def?.id, "Fingerprint",
                 StringComparison.OrdinalIgnoreCase);
             if (env?.facts == null || string.IsNullOrEmpty(paper.def?.id))
             {
@@ -195,6 +209,11 @@ namespace PapersPleaseIntegration.Patches
                 if (isPassport && string.Equals(field, "Face", StringComparison.OrdinalIgnoreCase) &&
                     !string.Equals(text.Trim(), "VALID", StringComparison.OrdinalIgnoreCase))
                     text = "DOESNT MATCH";
+                if (isFingerprints &&
+                    (string.Equals(field, "Fingerprints", StringComparison.OrdinalIgnoreCase) ||
+                     string.Equals(field, "Fingerprint", StringComparison.OrdinalIgnoreCase)) &&
+                    IsFingerprintMismatch(booth, paper, text))
+                    text = "DOESNT MATCH";
                 parts.Add($"{FriendlyField(field)}: {text}");
             }
 
@@ -223,6 +242,53 @@ namespace PapersPleaseIntegration.Patches
                 string category = isBrothelHelp ? "note" : paper.def.id;
                 Send(category, string.Join("\n", parts));
             }
+        }
+
+        private static bool IsFingerprintMismatch(Game::play.day.booth.Booth booth,
+            Game::play.day.booth.Paper paper, string paperCode)
+        {
+            try
+            {
+                var traveler = paper.boothEnv?.traveler ?? booth.engine?.env?.traveler ??
+                    booth.travelerEnt?.traveler;
+                string travelerCode = traveler?.fingerprintCode?.toString();
+
+                // Some booth setups do not expose the traveller code directly.
+                // The identity record contains the same authoritative value.
+                if (string.IsNullOrWhiteSpace(travelerCode))
+                {
+                    var recordValue = paper.boothEnv?.facts?.getValue("IdentityRecord/Fingerprints") ??
+                        booth.engine?.env?.facts?.getValue("IdentityRecord/Fingerprints");
+                    travelerCode = recordValue?.text;
+                }
+
+                if (string.IsNullOrWhiteSpace(paperCode) ||
+                    string.IsNullOrWhiteSpace(travelerCode))
+                    return false;
+
+                string normalizedPaperCode = NormalizeFingerprintCode(paperCode);
+                string normalizedTravelerCode = NormalizeFingerprintCode(travelerCode);
+                if (normalizedPaperCode.Length == 0 || normalizedTravelerCode.Length == 0)
+                    return false;
+
+                bool mismatch = !string.Equals(normalizedPaperCode, normalizedTravelerCode,
+                    StringComparison.Ordinal);
+                if (mismatch)
+                    Plugin.Log.LogInfo(
+                        $"Inspect Fingerprints: paperCode='{paperCode}'; travelerCode='{travelerCode}'; mismatch=True.");
+                return mismatch;
+            }
+            catch (Exception ex)
+            {
+                Plugin.Log.LogWarning($"Could not compare fingerprint codes: {ex.Message}");
+                return false;
+            }
+        }
+
+        private static string NormalizeFingerprintCode(string value)
+        {
+            return System.Text.RegularExpressions.Regex.Replace(
+                value, @"[^A-Za-z0-9]", string.Empty).ToUpperInvariant();
         }
 
         private static string FriendlyField(string field)

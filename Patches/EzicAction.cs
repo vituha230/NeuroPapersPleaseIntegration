@@ -59,7 +59,8 @@ namespace PapersPleaseIntegration.Patches
 
     internal static class EzicActionManager
     {
-        private const string TurnedContext = "The Ezic Card says: Corman Drex";
+        private const string FrontContext = "It says Ezic...";
+        private const string BackContext = "Corman Drex";
 
         private static readonly List<DocumentAction> inspectActions = new();
         private static readonly List<EzicAction> turnActions = new();
@@ -325,6 +326,28 @@ namespace PapersPleaseIntegration.Patches
             return ((Il2CppObjectBase)visuals[visuals.length - 1]).Cast<Game::app.vis.Visual>();
         }
 
+        internal static string GetInspectionContext(Game::play.day.booth.Paper paper)
+        {
+            if (paper == null)
+                return null;
+
+            try
+            {
+                string pageId = paper.get_pageId();
+                if (!string.IsNullOrEmpty(pageId))
+                    return IsBackSide(pageId, null) ? BackContext : FrontContext;
+
+                // Ezic has two pages. The page id is authoritative when the
+                // native paper provides it; the index is a safe fallback.
+                return paper.get_page() == 0 ? FrontContext : BackContext;
+            }
+            catch (Exception ex)
+            {
+                Plugin.Log.LogWarning($"Could not determine Ezic Card side: {ex.Message}");
+                return null;
+            }
+        }
+
         internal static void StartTurn(Game::play.day.booth.Booth booth,
             Game::play.day.booth.Paper paper)
         {
@@ -398,16 +421,15 @@ namespace PapersPleaseIntegration.Patches
                 string pageIdAfterTurn = pageId;
                 string linkAfterTurn = pendingTurnLink;
                 bool turnToBack = busyTurnToBack;
+                bool reachedBack = !string.IsNullOrEmpty(linkAfterTurn)
+                    ? IsBackSide(pageIdAfterTurn, linkAfterTurn)
+                    : turnToBack || IsBackSide(pageIdAfterTurn, null);
+                string context = reachedBack ? BackContext : FrontContext;
                 ClearBusy();
 
-                if (!string.IsNullOrEmpty(linkAfterTurn)
-                    ? IsBackSide(pageIdAfterTurn, linkAfterTurn)
-                    : turnToBack || IsBackSide(pageIdAfterTurn, null))
-                {
-                    Plugin.Log.LogInfo(
-                        $"Ezic Card: back side reached; page={page}; pageId={pageIdAfterTurn}; link={linkAfterTurn}.");
-                    NeuroContext.Support(TurnedContext, false);
-                }
+                Plugin.Log.LogInfo(
+                    $"Ezic Card: {(reachedBack ? "back" : "front")} side reached; page={page}; pageId={pageIdAfterTurn}; link={linkAfterTurn}.");
+                NeuroContext.Support(context, false);
             }
             catch (Exception ex)
             {
