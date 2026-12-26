@@ -49,6 +49,8 @@ namespace PapersPleaseIntegration.Patches
                 return "Entry Ticket";
             if (string.Equals(id, "EntryPermit", StringComparison.OrdinalIgnoreCase))
                 return "Entry Permit";
+            if (string.Equals(id, "DiplomaticAuth", StringComparison.OrdinalIgnoreCase))
+                return "Diplomatic Authorization";
             if (string.Equals(id, "WorkPermit", StringComparison.OrdinalIgnoreCase))
                 return "Work Permit";
             if (string.Equals(id, "BrothelHelp", StringComparison.OrdinalIgnoreCase))
@@ -1102,12 +1104,14 @@ namespace PapersPleaseIntegration.Patches
                 Plugin.Log.LogInfo($"Inspect EntryTicket: using manual target {entryTicketTarget.x},{entryTicketTarget.y}.");
                 return entryTicketTarget;
             }
-            if (string.Equals(paper?.def?.id, "EntryPermit", StringComparison.OrdinalIgnoreCase))
+            if (string.Equals(paper?.def?.id, "EntryPermit", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(paper?.def?.id, "DiplomaticAuth", StringComparison.OrdinalIgnoreCase))
             {
                 // Latest day-4 native drag ended at (256,204) when the Entry
-                // Permit was positioned for inspection.
+                // Permit was positioned for inspection. Diplomatic Authorization
+                // uses the same inspection position.
                 var entryPermitTarget = new Game::app.vis.PointData(256, 204);
-                Plugin.Log.LogInfo($"Inspect EntryPermit: using observed target {entryPermitTarget.x},{entryPermitTarget.y}.");
+                Plugin.Log.LogInfo($"Inspect {paper.def?.id}: using Entry Permit target {entryPermitTarget.x},{entryPermitTarget.y}.");
                 return entryPermitTarget;
             }
             if (string.Equals(paper?.def?.id, "IdCard", StringComparison.OrdinalIgnoreCase))
