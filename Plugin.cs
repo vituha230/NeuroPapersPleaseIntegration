@@ -57,6 +57,7 @@ public class Plugin : BasePlugin
         Harmony.CreateAndPatchAll(typeof(Patches.FingerprintActionManager));
         Harmony.CreateAndPatchAll(typeof(Patches.SearchActionManager));
         Harmony.CreateAndPatchAll(typeof(Patches.PhotoActionManager));
+        Harmony.CreateAndPatchAll(typeof(Patches.EzicActionManager));
         Harmony.CreateAndPatchAll(typeof(Patches.GiveBackActionManager));
 
     }

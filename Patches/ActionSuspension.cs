@@ -70,6 +70,7 @@ namespace PapersPleaseIntegration.Patches
             FingerprintActionManager.Suspend();
             SearchActionManager.Suspend();
             PhotoActionManager.Suspend();
+            EzicActionManager.Suspend();
             GiveBackActionManager.Suspend();
             StartDayActionManager.Suspend();
             ClockActionManager.Suspend();

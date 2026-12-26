@@ -45,6 +45,8 @@ namespace PapersPleaseIntegration.Patches
         {
             if (string.IsNullOrWhiteSpace(id))
                 return "document";
+            if (EzicActionManager.IsEzicId(id))
+                return "Ezic Card";
             if (string.Equals(id, "EntryTicket", StringComparison.OrdinalIgnoreCase))
                 return "Entry Ticket";
             if (string.Equals(id, "EntryPermit", StringComparison.OrdinalIgnoreCase))
@@ -294,6 +296,12 @@ namespace PapersPleaseIntegration.Patches
             }
         }
 
+        internal static bool IsPaperInInspectionZone(
+            Game::play.day.booth.Booth booth, Game::play.day.booth.Paper paper)
+        {
+            return IsBrothelHelpInInspectionZone(booth, paper);
+        }
+
         private static void RequestBrothelHelpReturn(Game::play.day.booth.Booth booth)
         {
             if (booth?.day == null || ActionSuspension.IsSuspended ||
@@ -449,7 +457,8 @@ namespace PapersPleaseIntegration.Patches
         }
 
         private static List<Game::play.day.booth.Paper> GetTravelerDocuments(
-            Game::play.day.booth.Booth booth, bool includeAdditional = false)
+            Game::play.day.booth.Booth booth, bool includeAdditional = false,
+            bool includeEzic = false)
         {
             var documents = new List<Game::play.day.booth.Paper>();
             var node = booth.papers?.h;
@@ -471,12 +480,15 @@ namespace PapersPleaseIntegration.Patches
                         string.Equals(paperId, "Fingerprint", StringComparison.OrdinalIgnoreCase);
                     bool isBrothelHelp = string.Equals(paperId, "BrothelHelp",
                         StringComparison.OrdinalIgnoreCase);
-                    if (!isHint && !isCitation && !isFingerprintBlank && !isIdentityRecord &&
-                        (paper.def?.fromTraveler == true || paper.def?.id == "Passport" ||
-                         string.Equals(paper.def?.id, "Pezpert", StringComparison.OrdinalIgnoreCase) ||
-                         string.Equals(paper.def?.id, "VisaSlip", StringComparison.OrdinalIgnoreCase) ||
-                         isFingerprints || isBrothelHelp ||
-                         (includeAdditional && IsPotentialAdditionalTravellerPaper(paper))))
+                    bool isEzic = EzicActionManager.IsEzicPaper(paper);
+                    bool includeThis = !isHint && !isCitation && !isFingerprintBlank && !isIdentityRecord &&
+                        (isEzic ? includeEzic :
+                         (paper.def?.fromTraveler == true || paper.def?.id == "Passport" ||
+                          string.Equals(paper.def?.id, "Pezpert", StringComparison.OrdinalIgnoreCase) ||
+                          string.Equals(paper.def?.id, "VisaSlip", StringComparison.OrdinalIgnoreCase) ||
+                          isFingerprints || isBrothelHelp ||
+                          (includeAdditional && IsPotentialAdditionalTravellerPaper(paper))));
+                    if (includeThis)
                         documents.Add(paper);
                 }
                 catch (Exception)
@@ -514,7 +526,7 @@ namespace PapersPleaseIntegration.Patches
             if (booth?.day == null || booth.papers?.length <= 0)
                 return;
 
-            var documents = GetTravelerDocuments(booth, true);
+            var documents = GetTravelerDocuments(booth, true, true);
             IntPtr travelerPointer = booth.engine?.env?.traveler?.Pointer ?? IntPtr.Zero;
             if (travelerPointer == IntPtr.Zero)
                 travelerPointer = booth.travelerEnt?.traveler?.Pointer ?? IntPtr.Zero;
@@ -722,6 +734,7 @@ namespace PapersPleaseIntegration.Patches
         private static bool IsTravellerOriginPaper(Game::play.day.booth.Paper paper)
         {
             return paper.def?.fromTraveler == true || paper.def?.id == "Passport" ||
+                EzicActionManager.IsEzicPaper(paper) ||
                 string.Equals(paper.def?.id, "Pezpert", StringComparison.OrdinalIgnoreCase) ||
                 string.Equals(paper.def?.id, "VisaSlip", StringComparison.OrdinalIgnoreCase) ||
                 string.Equals(paper.def?.id, "Fingerprints", StringComparison.OrdinalIgnoreCase) ||
@@ -884,6 +897,8 @@ namespace PapersPleaseIntegration.Patches
         private static string ArrivalDocumentName(Game::play.day.booth.Paper paper)
         {
             string id = paper.def?.id;
+            if (EzicActionManager.IsEzicId(id))
+                return "Ezic Card";
             switch (id)
             {
                 case "Passport": return "passport";
@@ -922,10 +937,11 @@ namespace PapersPleaseIntegration.Patches
             bool reusable = IsReusableInspection(paper);
             bool isLateBrothelHelp = string.Equals(paper?.def?.id, "BrothelHelp",
                 StringComparison.OrdinalIgnoreCase);
+            bool isEzic = EzicActionManager.IsEzicPaper(paper);
             if (ActionSuspension.IsSuspended || paper?.deskItem == null ||
                 busyPapers.Contains(paper.Pointer) ||
                 (!reusable && handledPapers.Contains(paper.Pointer)) ||
-                (GiveBackActionManager.IsAwaitingNextTraveler && !isLateBrothelHelp))
+                (GiveBackActionManager.IsAwaitingNextTraveler && !isLateBrothelHelp && !isEzic))
                 return;
 
             if (reusable)
@@ -1001,6 +1017,7 @@ namespace PapersPleaseIntegration.Patches
         }
 
         internal static bool nativeDragSucceeded;
+        internal static bool IsDragInProgress => activeDragItem != null;
         private static Game::play.day.booth.DeskItem activeDragItem;
 
         [HarmonyPatch(typeof(Game::play.day.booth.DeskItem), "react")]

@@ -61,6 +61,7 @@ namespace PapersPleaseIntegration.Patches
         private static int lastGiveBackTargetDayId = -1;
 
         public static bool IsAwaitingNextTraveler => awaitingNextTraveler;
+        internal static bool IsBusy => busy;
 
         internal static bool IsTravellerFullyProcessed(int dayId)
         {
@@ -533,7 +534,7 @@ namespace PapersPleaseIntegration.Patches
         }
 
         internal static IEnumerator GiveBackDocument(Game::play.day.booth.Booth booth,
-            Game::play.day.booth.Paper paper)
+            Game::play.day.booth.Paper paper, bool forceNativeGive = false)
         {
             var traveler = booth.travelerEnt;
             var item = paper.deskItem;
@@ -573,10 +574,13 @@ namespace PapersPleaseIntegration.Patches
             yield return new WaitForSecondsRealtime(0.25f);
             var giveable = booth.deskItem_testGiveable(item);
             Plugin.Log.LogInfo($"Give back: after drag {paper.idWithIndex} wasGiven={item.get_wasGiven()}; giveable={giveable}; canGive={item.get_canGive()}; remainingDocuments={GetDocuments(booth).Count}.");
-            if (!item.get_wasGiven() && giveable == Game::play.day.booth.Giveable.YES_NOW)
+            if (!item.get_wasGiven() &&
+                (giveable == Game::play.day.booth.Giveable.YES_NOW || forceNativeGive))
             {
                 // The isolated drag does not update the normal give
-                // icon. Use the same native callback as a real drop.
+                // icon. Use the same native callback as a real drop. Special
+                // traveller items can request the callback explicitly even
+                // when they do not expose the native give icon.
                 booth.deskItem_onGiven(item);
                 Plugin.Log.LogInfo($"Give back: invoked native deskItem_onGiven for {paper.idWithIndex}.");
             }
