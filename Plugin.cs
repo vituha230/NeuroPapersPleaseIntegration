@@ -58,6 +58,8 @@ public class Plugin : BasePlugin
         Harmony.CreateAndPatchAll(typeof(Patches.PhotoActionManager));
         Harmony.CreateAndPatchAll(typeof(Patches.EzicActionManager));
         Harmony.CreateAndPatchAll(typeof(Patches.EzicCodeKeyActionManager));
+        Harmony.CreateAndPatchAll(typeof(Patches.InvestigatorActionManager));
+        Harmony.CreateAndPatchAll(typeof(Patches.BusinessCardActionManager));
         Harmony.CreateAndPatchAll(typeof(Patches.PlaqueActionManager));
         Harmony.CreateAndPatchAll(typeof(Patches.GiveBackActionManager));
 

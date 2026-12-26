@@ -16,7 +16,10 @@ namespace PapersPleaseIntegration.Patches
         private static IntPtr speakerTravelerPointer = IntPtr.Zero;
         private static bool speakerIsPrisonGuard;
         private static bool speakerIsOfficer;
+        private static bool speakerIsInvestigator;
         private static bool speakerIsEzicAgent;
+        private static int investigatorDayId = -1;
+        private static IntPtr investigatorTravelerPointer = IntPtr.Zero;
         private static string prisonGuardName;
 
         [HarmonyPatch(typeof(Game::play.day.BoothEngine), "speak")]
@@ -39,22 +42,35 @@ namespace PapersPleaseIntegration.Patches
         [HarmonyPostfix]
         private static void ResetForNewTraveler(Game::play.day.BoothEnv __instance)
         {
+            InvestigatorActionManager.NotifyNewTraveler();
+            BusinessCardActionManager.NotifyNewTraveler();
             int dayId = __instance?.day?.id ?? -1;
+            bool newDay = speakerDayId != dayId;
+            if (newDay)
+            {
+                investigatorDayId = -1;
+                investigatorTravelerPointer = IntPtr.Zero;
+            }
+
             var traveler = __instance?.traveler;
             speakerDayId = dayId;
             speakerTravelerPointer = traveler?.Pointer ?? IntPtr.Zero;
             speakerIsPrisonGuard = dayId >= 0 && IsPrisonGuard(__instance.day, traveler);
             speakerIsOfficer = !speakerIsPrisonGuard && dayId >= 0 &&
                 IsOfficer(__instance.day, traveler);
-            speakerIsEzicAgent = !speakerIsPrisonGuard && !speakerIsOfficer && dayId >= 0 &&
-                IsEzicAgent(__instance.day, traveler);
+            speakerIsInvestigator = !speakerIsPrisonGuard && !speakerIsOfficer && dayId >= 0 &&
+                IsInvestigator(__instance.day, traveler);
+            speakerIsEzicAgent = !speakerIsPrisonGuard && !speakerIsOfficer &&
+                !speakerIsInvestigator && dayId >= 0 && IsEzicAgent(__instance.day, traveler);
             prisonGuardName = null;
             PokeManager.SetGuardDialogueActive(dayId, speakerIsPrisonGuard);
-            PokeManager.SetOfficerDialogueActive(dayId, speakerIsOfficer);
+            PokeManager.SetOfficerDialogueActive(dayId, speakerIsOfficer || speakerIsInvestigator);
             if (speakerIsPrisonGuard)
                 Plugin.Log.LogInfo($"Prison guard arrival: day={dayId}; specId={traveler?.specId}.");
             else if (speakerIsOfficer)
                 Plugin.Log.LogInfo($"Officer arrival: day={dayId}; specId={traveler?.specId}.");
+            else if (speakerIsInvestigator)
+                Plugin.Log.LogInfo($"Investigator arrival: day={dayId}; specId={traveler?.specId}; special={traveler?.special}.");
             else if (speakerIsEzicAgent)
                 Plugin.Log.LogInfo($"Ezic agent arrival: day={dayId}; specId={traveler?.specId}; special={traveler?.special}.");
         }
@@ -63,13 +79,16 @@ namespace PapersPleaseIntegration.Patches
         {
             if (booth?.day == null)
                 return "Traveller";
+            var traveler = booth.engine?.env?.traveler ?? booth.travelerEnt?.traveler;
+            if ((speakerDayId == booth.day.id && speakerIsInvestigator) ||
+                (traveler != null && IsInvestigator(booth.day, traveler)))
+                return "Investigator";
             if (speakerDayId == booth.day.id && speakerIsOfficer)
                 return "Officer";
             if (speakerDayId == booth.day.id && speakerIsPrisonGuard)
                 return string.IsNullOrWhiteSpace(prisonGuardName)
                     ? "Military Person"
                     : prisonGuardName;
-            var traveler = booth.engine?.env?.traveler ?? booth.travelerEnt?.traveler;
             if ((speakerDayId == booth.day.id && speakerIsEzicAgent) ||
                 (traveler != null && IsEzicAgent(booth.day, traveler)))
                 return "Ezic Agent";
@@ -88,6 +107,16 @@ namespace PapersPleaseIntegration.Patches
                 speakerIsOfficer;
         }
 
+        internal static bool IsInvestigatorArrival(Game::play.day.booth.Booth booth)
+        {
+            if (booth?.day == null)
+                return false;
+            if (speakerDayId == booth.day.id && speakerIsInvestigator)
+                return true;
+            var traveler = booth.engine?.env?.traveler ?? booth.travelerEnt?.traveler;
+            return traveler != null && IsInvestigator(booth.day, traveler);
+        }
+
         internal static bool IsEzicAgentArrival(Game::play.day.booth.Booth booth)
         {
             if (booth?.day == null)
@@ -104,6 +133,9 @@ namespace PapersPleaseIntegration.Patches
                 return "Traveller";
 
             var traveler = booth.engine?.env?.traveler ?? booth.travelerEnt?.traveler;
+            if ((speakerDayId == booth.day.id && speakerIsInvestigator) ||
+                (traveler != null && IsInvestigator(booth.day, traveler)))
+                return "Investigator";
             if ((speakerDayId == booth.day.id && speakerIsOfficer) ||
                 (traveler != null && IsOfficer(booth.day, traveler)))
                 return "Officer";
@@ -117,6 +149,7 @@ namespace PapersPleaseIntegration.Patches
         {
             if (booth?.day != null)
             {
+                speakerIsInvestigator = false;
                 PokeManager.SetGuardDialogueActive(booth.day.id, false);
                 PokeManager.SetOfficerDialogueActive(booth.day.id, false);
             }
@@ -161,15 +194,11 @@ namespace PapersPleaseIntegration.Patches
 
             bool silent = string.IsNullOrWhiteSpace(normalized) ||
                 normalized.Trim() == "...";
-            if (silent && !fromInspector)
-            {
-                NeuroContext.Support(speaker + " remains silent...");
+            if (silent)
                 return;
-            }
 
-            string phrase = silent ? "Silent" : normalized;
             string prefix = fromInspector ? "You said: " : speaker + " says: ";
-            NeuroContext.Support(prefix + phrase);
+            NeuroContext.Support(prefix + normalized);
         }
 
         private static string ResolveSpeaker(Game::play.day.BoothEngine engine,
@@ -188,10 +217,16 @@ namespace PapersPleaseIntegration.Patches
                  speakerTravelerPointer != travelerPointer);
             if (newDay || newTraveler || speakerDayId < 0)
             {
+                if (newDay)
+                {
+                    investigatorDayId = -1;
+                    investigatorTravelerPointer = IntPtr.Zero;
+                }
                 speakerDayId = dayId;
                 speakerTravelerPointer = travelerPointer;
                 speakerIsPrisonGuard = false;
                 speakerIsOfficer = false;
+                speakerIsInvestigator = false;
                 speakerIsEzicAgent = false;
                 prisonGuardName = null;
                 PokeManager.SetGuardDialogueActive(dayId, false);
@@ -222,7 +257,17 @@ namespace PapersPleaseIntegration.Patches
                 PokeManager.SetOfficerDialogueActive(dayId, true);
             }
 
-            if (!speakerIsPrisonGuard && !speakerIsOfficer && IsEzicAgent(day, traveler))
+            if (!speakerIsPrisonGuard && !speakerIsOfficer && IsInvestigator(day, traveler))
+            {
+                if (!speakerIsInvestigator)
+                    Plugin.Log.LogInfo(
+                        $"Investigator speech detected: day={dayId}; specId={traveler?.specId}; special={traveler?.special}.");
+                speakerIsInvestigator = true;
+                PokeManager.SetOfficerDialogueActive(dayId, true);
+            }
+
+            if (!speakerIsPrisonGuard && !speakerIsOfficer && !speakerIsInvestigator &&
+                IsEzicAgent(day, traveler))
             {
                 if (!speakerIsEzicAgent)
                     Plugin.Log.LogInfo(
@@ -230,6 +275,8 @@ namespace PapersPleaseIntegration.Patches
                 speakerIsEzicAgent = true;
             }
 
+            if (speakerIsInvestigator)
+                return "Investigator";
             if (speakerIsOfficer)
                 return "Officer";
             if (speakerIsEzicAgent)
@@ -298,6 +345,52 @@ namespace PapersPleaseIntegration.Patches
                 Plugin.Log.LogWarning($"Could not inspect native Ezic-agent state: {ex.Message}");
                 return false;
             }
+        }
+
+        private static bool IsInvestigatorId(string id)
+        {
+            return !string.IsNullOrWhiteSpace(id) &&
+                (id.IndexOf("SECRET_POLICE", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                 id.IndexOf("INVESTIGATOR", StringComparison.OrdinalIgnoreCase) >= 0);
+        }
+
+        private static bool IsInvestigator(Game::play.day.Day day,
+            Game::play.day.Traveler traveler)
+        {
+            if (IsInvestigatorId(traveler?.specId) || IsInvestigatorId(traveler?.special))
+            {
+                investigatorDayId = day?.id ?? -1;
+                investigatorTravelerPointer = traveler?.Pointer ?? IntPtr.Zero;
+                return true;
+            }
+
+            try
+            {
+                string nextId = day?.getNextTravelerId();
+                if (traveler == null && IsInvestigatorId(nextId))
+                {
+                    investigatorDayId = day?.id ?? -1;
+                    return true;
+                }
+
+                // Some saves expose the secret-police flag without a spec ID.
+                // Remember the first native traveller so a later ordinary
+                // traveller on the same day is not mislabeled.
+                if (traveler != null && day?.getFirstTravelerIsSecretPolice() == true &&
+                    (investigatorDayId < 0 || investigatorDayId == day.id) &&
+                    (investigatorTravelerPointer == IntPtr.Zero ||
+                     investigatorTravelerPointer == traveler.Pointer))
+                {
+                    investigatorDayId = day.id;
+                    investigatorTravelerPointer = traveler.Pointer;
+                    return true;
+                }
+            }
+            catch (Exception ex)
+            {
+                Plugin.Log.LogWarning($"Could not inspect native investigator state: {ex.Message}");
+            }
+            return false;
         }
 
         private static bool IsOfficer(Game::play.day.Day day,

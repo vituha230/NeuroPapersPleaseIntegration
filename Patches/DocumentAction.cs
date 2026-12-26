@@ -45,6 +45,9 @@ namespace PapersPleaseIntegration.Patches
         {
             if (string.IsNullOrWhiteSpace(id))
                 return "document";
+            string investigatorName = InvestigatorActionManager.FriendlyItemName(id);
+            if (!string.IsNullOrWhiteSpace(investigatorName))
+                return investigatorName;
             if (EzicCodeKeyActionManager.IsEzicCodeKeyId(id))
                 return "Ezic Code Key";
             if (EzicActionManager.IsSpyDocsFakeId(id))
@@ -61,6 +64,8 @@ namespace PapersPleaseIntegration.Patches
                 return "Entry Ticket";
             if (string.Equals(id, "EntryPermit", StringComparison.OrdinalIgnoreCase))
                 return "Entry Permit";
+            if (string.Equals(id, "IdSupplement", StringComparison.OrdinalIgnoreCase))
+                return "Identity Supplement";
             if (string.Equals(id, "DiplomaticAuth", StringComparison.OrdinalIgnoreCase))
                 return "Diplomatic Authorization";
             if (string.Equals(id, "WorkPermit", StringComparison.OrdinalIgnoreCase))
@@ -111,6 +116,9 @@ namespace PapersPleaseIntegration.Patches
         private static int brothelHelpReturnDayId = -1;
         private static IntPtr brothelHelpReturnPaperPointer;
 
+        internal static bool IsBrothelHelpReturnBusy =>
+            brothelHelpReturnRequested || brothelHelpReturnBusy;
+
         [HarmonyPatch(typeof(Game::play.day.booth.Booth), "update")]
         [HarmonyPostfix]
         private static void TrackDocuments(Game::play.day.booth.Booth __instance)
@@ -136,8 +144,7 @@ namespace PapersPleaseIntegration.Patches
                     continue;
 
                 nativeAddedPaperIds.Add(id);
-                if (id.StartsWith("HintMissing", StringComparison.OrdinalIgnoreCase) &&
-                    StartDayActionManager.IsDayStarted(__instance.day.id))
+                if (id.StartsWith("HintMissing", StringComparison.OrdinalIgnoreCase))
                     travellerReadyDayId = __instance.day.id;
                 Plugin.Log.LogInfo(
                     $"Native paper addition marked for counter context: id={id}; day={__instance.day.id}.");
@@ -190,7 +197,10 @@ namespace PapersPleaseIntegration.Patches
 
             foreach (var paper in documents)
             {
-                if (handledPapers.Contains(paper.Pointer) || busyPapers.Contains(paper.Pointer) ||
+                // Business cards share one dedicated give action rather than
+                // creating an inspection action for every card.
+                if (BusinessCardActionManager.IsBusinessCardPaper(paper) ||
+                    handledPapers.Contains(paper.Pointer) || busyPapers.Contains(paper.Pointer) ||
                     registeredActions.Exists(action => action.PaperPointer == paper.Pointer))
                     continue;
 
@@ -387,15 +397,18 @@ namespace PapersPleaseIntegration.Patches
                 if (item == null)
                     yield break;
 
-                // Use the normal give-back destination, shifted right so the
-                // note is dropped on the counter instead of handed to the
-                // traveller. Keep the saved position as a fallback when no
-                // give-back target is available.
-                var target = GiveBackActionManager.GetGiveBackTarget(booth, paper);
-                if (target != null)
-                    target = new Game::app.vis.PointData(target.x + 50, target.y);
-                else
-                    target = brothelHelpCounterPosition;
+                // Use the shared counter location observed from the latest
+                // manual PlaqueOne drag. Keep the old per-paper targets only
+                // as a fallback if the shared target is unavailable.
+                var target = DocumentActionManager.GetNextTravellerCounterTarget();
+                if (target == null)
+                {
+                    target = GiveBackActionManager.GetGiveBackTarget(booth, paper);
+                    if (target != null)
+                        target = new Game::app.vis.PointData(target.x + 50, target.y);
+                    else
+                        target = brothelHelpCounterPosition;
+                }
                 var start = item.autoUnclippedCenter();
                 if (target == null || start == null)
                     yield break;
@@ -496,6 +509,7 @@ namespace PapersPleaseIntegration.Patches
                     bool isBrothelHelp = string.Equals(paperId, "BrothelHelp",
                         StringComparison.OrdinalIgnoreCase);
                     bool isEzic = EzicActionManager.IsEzicPaper(paper);
+                    bool isInvestigatorItem = InvestigatorActionManager.IsPoliceItem(paper);
                     bool isSpyDocs = EzicActionManager.IsSpyDocsPaper(paper);
                     bool isPlaque = PlaqueActionManager.IsPlaquePaper(paper);
                     bool isEzicCodeKey = EzicCodeKeyActionManager.IsEzicCodeKeyPaper(paper);
@@ -504,7 +518,7 @@ namespace PapersPleaseIntegration.Patches
                          isPlaque ? includeAdditional :
                          isSpyDocs ? includeAdditional :
                          isEzic ? includeEzic :
-                         (paper.def?.fromTraveler == true || paper.def?.id == "Passport" ||
+                         (isInvestigatorItem || paper.def?.fromTraveler == true || paper.def?.id == "Passport" ||
                           string.Equals(paper.def?.id, "Pezpert", StringComparison.OrdinalIgnoreCase) ||
                           string.Equals(paper.def?.id, "VisaSlip", StringComparison.OrdinalIgnoreCase) ||
                           isFingerprints || isBrothelHelp ||
@@ -584,9 +598,7 @@ namespace PapersPleaseIntegration.Patches
                 // message. Native traveller data still identifies the arrival,
                 // so remember readiness for the poke window instead of waiting
                 // forever for a document message that will never arrive.
-                if (booth.travelerEnt != null &&
-                    StartDayActionManager.IsDayStarted(booth.day.id) &&
-                    GetInitialPaperIds(booth).Count == 0)
+                if (GetInitialPaperIds(booth).Count == 0)
                     travellerReadyDayId = booth.day.id;
                 return;
             }
@@ -771,15 +783,15 @@ namespace PapersPleaseIntegration.Patches
                 dayStartPaperPointersCaptured = false;
             }
 
-            bool dayStarted = StartDayActionManager.IsDayStarted(dayId);
             bool travelerPresent = booth.engine?.env?.traveler != null ||
                 booth.travelerEnt?.traveler != null;
             bool firstArrivalTracked = arrivalDayId == dayId;
 
-            // Capture counter papers before the first traveller arrives. Once
-            // the arrival is tracked, new traveller documents must not be
-            // mistaken for items that lingered from the previous day.
-            if (!dayStarted || (!travelerPresent && !firstArrivalTracked))
+            // Capture the initial counter papers only before the first native
+            // traveller arrives. Start day is not required for this snapshot:
+            // an early arrival must not cause its new papers to be added to
+            // the day-start set and then filtered out as pre-existing items.
+            if (!travelerPresent && !firstArrivalTracked)
             {
                 bool wasCaptured = dayStartPaperPointersCaptured;
                 var node = booth.papers.h;
@@ -849,6 +861,7 @@ namespace PapersPleaseIntegration.Patches
         private static bool IsTravellerOriginPaper(Game::play.day.booth.Paper paper)
         {
             return paper.def?.fromTraveler == true || paper.def?.id == "Passport" ||
+                InvestigatorActionManager.IsPoliceItem(paper) ||
                 EzicActionManager.IsEzicPaper(paper) || EzicActionManager.IsSpyDocsPaper(paper) ||
                 EzicCodeKeyActionManager.IsEzicCodeKeyPaper(paper) ||
                 PlaqueActionManager.IsPlaquePaper(paper) ||
@@ -1016,6 +1029,9 @@ namespace PapersPleaseIntegration.Patches
         private static string ArrivalDocumentName(Game::play.day.booth.Paper paper)
         {
             string id = paper.def?.id;
+            string investigatorName = InvestigatorActionManager.FriendlyItemName(id);
+            if (!string.IsNullOrWhiteSpace(investigatorName))
+                return investigatorName;
             if (EzicCodeKeyActionManager.IsEzicCodeKeyId(id))
                 return "Ezic Code Key";
             if (PlaqueActionManager.IsPlaqueId(id))
@@ -1061,9 +1077,10 @@ namespace PapersPleaseIntegration.Patches
 
         public static void Start(Game::play.day.booth.Booth booth, Game::play.day.booth.Paper paper)
         {
-            // Spy documents and plaques have dedicated actions; never fall
-            // back to the generic document inspection action for them.
-            if (EzicCodeKeyActionManager.IsEzicCodeKeyPaper(paper) ||
+            // Business cards, spy documents, and plaques have dedicated
+            // actions; never fall back to the generic inspection action.
+            if (BusinessCardActionManager.IsBusinessCardPaper(paper) ||
+                EzicCodeKeyActionManager.IsEzicCodeKeyPaper(paper) ||
                 EzicActionManager.IsSpyDocsPaper(paper) || PlaqueActionManager.IsPlaquePaper(paper))
                 return;
             bool reusable = IsReusableInspection(paper);
@@ -1241,6 +1258,14 @@ namespace PapersPleaseIntegration.Patches
             }
         }
 
+        internal static Game::app.vis.PointData GetNextTravellerCounterTarget()
+        {
+            // The latest manual PlaqueOne drag ended with its item center at
+            // (28,247). DragWithNativeReact starts at the item center, so this
+            // is the item-centered destination for next-traveller returns.
+            return new Game::app.vis.PointData(28, 247);
+        }
+
         internal static Game::app.vis.PointData FindInspectionTarget(
             Game::play.day.booth.Booth booth, Game::play.day.booth.Paper paper)
         {
@@ -1262,6 +1287,15 @@ namespace PapersPleaseIntegration.Patches
                 var entryPermitTarget = new Game::app.vis.PointData(256, 204);
                 Plugin.Log.LogInfo($"Inspect {paper.def?.id}: using Entry Permit target {entryPermitTarget.x},{entryPermitTarget.y}.");
                 return entryPermitTarget;
+            }
+            if (string.Equals(paper?.def?.id, "IdSupplement", StringComparison.OrdinalIgnoreCase))
+            {
+                // Latest BepInEx native drag ended with both itemCenter and
+                // dragCurStagePos at (505,181). Use that item-centered
+                // inspection position for the Identity Supplement.
+                var idSupplementTarget = new Game::app.vis.PointData(505, 181);
+                Plugin.Log.LogInfo($"Inspect IdSupplement: using latest observed target {idSupplementTarget.x},{idSupplementTarget.y}.");
+                return idSupplementTarget;
             }
             if (string.Equals(paper?.def?.id, "IdCard", StringComparison.OrdinalIgnoreCase))
             {

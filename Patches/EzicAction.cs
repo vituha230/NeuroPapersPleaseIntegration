@@ -276,6 +276,14 @@ namespace PapersPleaseIntegration.Patches
             UpdateBusy(booth);
             RememberEzicCounterPositions(booth);
 
+            // Ezic actions join the normal day actions only after the Start
+            // day action has been registered, just like Check clock.
+            if (!StartDayActionManager.CanRegisterDayActions(booth.day.id))
+            {
+                UnregisterAll();
+                return;
+            }
+
             if (ActionSuspension.IsSuspended)
             {
                 UnregisterAll();
@@ -1020,14 +1028,21 @@ namespace PapersPleaseIntegration.Patches
                         !DocumentActionManager.IsPaperInInspectionZone(booth, paper))
                         continue;
 
-                    Game::app.vis.PointData target;
-                    bool hasSavedPosition = ezicCounterPositions.TryGetValue(
-                        GetCounterKey(booth, paper), out target);
-                    if (!hasSavedPosition || target == null)
+                    // Every Ezic item returned by Call next traveller uses
+                    // the same item-centered counter location as the other
+                    // next-traveller return paths. Retain the old per-paper
+                    // positions only as a fallback.
+                    var target = DocumentActionManager.GetNextTravellerCounterTarget();
+                    if (target == null)
                     {
-                        target = GiveBackActionManager.GetGiveBackTarget(booth, paper);
-                        if (target != null)
-                            target = new Game::app.vis.PointData(target.x + 50, target.y);
+                        bool hasSavedPosition = ezicCounterPositions.TryGetValue(
+                            GetCounterKey(booth, paper), out target);
+                        if (!hasSavedPosition || target == null)
+                        {
+                            target = GiveBackActionManager.GetGiveBackTarget(booth, paper);
+                            if (target != null)
+                                target = new Game::app.vis.PointData(target.x + 50, target.y);
+                        }
                     }
 
                     var start = item.autoUnclippedCenter();

@@ -72,6 +72,8 @@ namespace PapersPleaseIntegration.Patches
             PhotoActionManager.Suspend();
             EzicActionManager.Suspend();
             EzicCodeKeyActionManager.Suspend();
+            InvestigatorActionManager.Suspend();
+            BusinessCardActionManager.Suspend();
             PlaqueActionManager.Suspend();
             GiveBackActionManager.Suspend();
             StartDayActionManager.Suspend();

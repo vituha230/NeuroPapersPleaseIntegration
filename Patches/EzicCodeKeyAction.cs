@@ -102,6 +102,8 @@ namespace PapersPleaseIntegration.Patches
             return FindPapers(booth).Exists(IsEzicCodeKeyPaper);
         }
 
+        internal static bool IsBusy => busy || returnBusy || returnRequested;
+
         [HarmonyPatch(typeof(Game::play.day.booth.Booth), "update")]
         [HarmonyPostfix]
         private static void TrackEzicCodeKey(Game::play.day.booth.Booth __instance)
@@ -184,7 +186,8 @@ namespace PapersPleaseIntegration.Patches
             if (returnRequested && !busy && !returnBusy)
                 StartReturnRoutine(booth, key, grid);
 
-            if (ActionSuspension.IsSuspended)
+            if (ActionSuspension.IsSuspended ||
+                !StartDayActionManager.CanRegisterDayActions(dayId))
             {
                 Unregister();
                 return;
@@ -602,7 +605,7 @@ namespace PapersPleaseIntegration.Patches
 
                     Plugin.Log.LogInfo(
                         $"Ezic Code Key: returning {paper.idWithIndex} from {Point(start)} " +
-                        $"to saved counter {Point(target)}.");
+                        $"to next-traveller counter {Point(target)}.");
                     var dragRoutine = DocumentActionManager.DragWithNativeReact(item, start, target);
                     bool dragFailed = false;
                     try
@@ -638,7 +641,7 @@ namespace PapersPleaseIntegration.Patches
                             $"Ezic Code Key: could not return {paper.idWithIndex} to the counter.");
                     else
                         Plugin.Log.LogInfo(
-                            $"Ezic Code Key: {paper.idWithIndex} returned to its original counter position.");
+                            $"Ezic Code Key: {paper.idWithIndex} returned to the shared counter position.");
 
                     yield return new WaitForSecondsRealtime(0.25f);
                 }
@@ -659,6 +662,10 @@ namespace PapersPleaseIntegration.Patches
         private static Game::app.vis.PointData GetCounterTarget(
             Game::play.day.booth.Booth booth, Game::play.day.booth.Paper paper)
         {
+            var sharedTarget = DocumentActionManager.GetNextTravellerCounterTarget();
+            if (sharedTarget != null)
+                return sharedTarget;
+
             if (IsEzicCodeKeyPaper(paper))
             {
                 if (keyCounterDayId == booth.day.id &&

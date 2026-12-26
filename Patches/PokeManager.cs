@@ -34,6 +34,8 @@ namespace PapersPleaseIntegration.Patches
         private static bool guardDialogueActive;
         private static int officerDialogueDayId = -1;
         private static bool officerDialogueActive;
+        private static bool gamePaused;
+        private static double gamePauseStarted;
 
         [HarmonyPatch(typeof(Game::play.day.border.Border), "update")]
         [HarmonyPostfix]
@@ -54,6 +56,13 @@ namespace PapersPleaseIntegration.Patches
                 }
                 trackedDayId = dayId;
                 ResetTimeout();
+            }
+
+            if (gamePaused)
+            {
+                if (running || activeDayId >= 0)
+                    Sync(false, dayId);
+                return;
             }
 
             bool suspended = ActionSuspension.IsSuspended;
@@ -98,6 +107,44 @@ namespace PapersPleaseIntegration.Patches
                 !suspended && !dialogueSuspended;
             Sync(dayId >= 0 && !suspended && !dialogueSuspended &&
                 (naturalAvailable || timeoutAvailable), dayId);
+        }
+
+        [HarmonyPatch(typeof(Game::play.GameTransition), "setPause")]
+        [HarmonyPostfix]
+        private static void TrackGamePause(bool pause)
+        {
+            SetGamePaused(pause);
+        }
+
+        private static void SetGamePaused(bool paused)
+        {
+            if (gamePaused == paused)
+                return;
+
+            gamePaused = paused;
+            if (paused)
+            {
+                gamePauseStarted = Time.realtimeSinceStartup;
+                Sync(false, trackedDayId);
+                Plugin.Log.LogInfo("Native game pause: pokes suspended.");
+                return;
+            }
+
+            // Realtime keeps advancing while Esc pauses the game. Move the
+            // disabled timer forward by the paused interval so the watchdog
+            // does not fire immediately when play resumes.
+            if (disabledDayId >= 0 && disabledSince >= 0 && gamePauseStarted > 0)
+                disabledSince += Time.realtimeSinceStartup - gamePauseStarted;
+            gamePauseStarted = 0;
+            Plugin.Log.LogInfo("Native game resume: refreshing poke state.");
+
+            int dayId = trackedDayId;
+            if (dayId >= 0 && IsDayActive(dayId) &&
+                !ActionSuspension.IsSuspended && !IsDialogueActive(dayId) &&
+                ShouldPoke(dayId))
+            {
+                Sync(true, dayId);
+            }
         }
 
         private static bool IsDialogueActive(int dayId)
@@ -250,6 +297,9 @@ namespace PapersPleaseIntegration.Patches
 
         private static bool ShouldPoke(int dayId)
         {
+            if (gamePaused)
+                return false;
+
             if (IsDialogueActive(dayId))
                 return false;
 

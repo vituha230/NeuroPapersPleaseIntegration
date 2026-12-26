@@ -276,20 +276,30 @@ namespace PapersPleaseIntegration.Patches
         private static bool HasCreditsFor(Game::play.night.ent.BudgetEnt budget,
             Game::play.night.ent.BudgetLineEnt line)
         {
+            // Ezic Gift is a free story bonus, not a maintenance expense.
+            // Native cost values must not restrict selecting it.
+            if (IsEzicGift(line))
+                return true;
+
             var model = budget?.family?.budget;
             if (model == null || line?.budgetLine == null)
                 return true;
 
             try
             {
+                // Budget.get_total() is the game's own current available
+                // balance. It already includes salary, savings, and the
+                // enabled selectable lines, so do not reconstruct that total
+                // from the individual lines here. willPay() is not an
+                // affordability gate for a deselected line: food can report
+                // false even when the native total covers its cost.
                 int available = model.get_total();
-                int cost = Math.Abs(line.budgetLine.cost);
-                bool nativeWillPay = model.willPay(line.budgetLine.name);
-                bool enoughByTotal = available >= cost;
+                int nativeCost = line.budgetLine.cost;
+                bool enoughByTotal = nativeCost >= 0 || available >= -nativeCost;
                 Plugin.Log.LogInfo(
                     $"Day-end affordability: {FriendlyLineName(line)}; available={available}; " +
-                    $"cost={cost}; nativeWillPay={nativeWillPay}.");
-                return nativeWillPay && enoughByTotal;
+                    $"nativeCost={nativeCost}; enoughByTotal={enoughByTotal}.");
+                return enoughByTotal;
             }
             catch (Exception ex)
             {
@@ -454,6 +464,8 @@ namespace PapersPleaseIntegration.Patches
         {
             if (line?.budgetLine == null)
                 return false;
+            if (IsEzicGift(line))
+                return true;
             try
             {
                 if (IsInformationLine(line.budgetLine) ||
@@ -480,6 +492,16 @@ namespace PapersPleaseIntegration.Patches
         {
             return line?.mustPay != null &&
                 SameNative(line.mustPay, Game::play.night.MustPay.YES);
+        }
+
+        private static bool IsEzicGift(Game::play.night.ent.BudgetLineEnt line)
+        {
+            string name = line?.budgetLine?.name;
+            if (string.IsNullOrWhiteSpace(name))
+                return false;
+
+            string normalized = name.Replace(" ", "").Replace("_", "").Replace("-", "");
+            return string.Equals(normalized, "EZICGIFT", StringComparison.OrdinalIgnoreCase);
         }
 
         private static string FriendlyLineName(Game::play.night.ent.BudgetLineEnt line)

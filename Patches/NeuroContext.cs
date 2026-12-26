@@ -168,6 +168,12 @@ namespace PapersPleaseIntegration.Patches
                     Plugin.Log.LogInfo("Inspect BrothelHelp: sending image-backed note text.");
                     Send("note", BrothelHelpImageText);
                 }
+                else
+                {
+                    string investigatorName = InvestigatorActionManager.FriendlyItemName(paper.def?.id);
+                    if (!string.IsNullOrWhiteSpace(investigatorName))
+                        Support(investigatorName, false);
+                }
                 return;
             }
 
@@ -265,9 +271,15 @@ namespace PapersPleaseIntegration.Patches
                 Plugin.Log.LogInfo("Inspect BrothelHelp: no native text facts; sending image-backed note text.");
             }
 
+            if (parts.Count == 0 && InvestigatorActionManager.IsPoliceItem(paper))
+                parts.Add(InvestigatorActionManager.FriendlyItemName(paper.def?.id));
+
             if (parts.Count > 0)
             {
                 string category = isBrothelHelp ? "note" : paper.def.id;
+                string investigatorName = InvestigatorActionManager.FriendlyItemName(paper.def?.id);
+                if (!string.IsNullOrWhiteSpace(investigatorName))
+                    category = investigatorName;
                 Send(category, string.Join("\n", parts));
             }
         }

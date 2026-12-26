@@ -94,6 +94,11 @@ namespace PapersPleaseIntegration.Patches
         internal static void TravelerLeft(Game::play.day.booth.Booth booth,
             string leaveDirection)
         {
+            // Investigator papers can be removed while the Ezic key/grid stay
+            // on the desk. Explicitly retire all investigator actions on the
+            // native leave callback, before any completion/reset path runs.
+            InvestigatorActionManager.NotifyTravelerLeft(booth);
+            BusinessCardActionManager.NotifyTravelerLeft(booth);
             if (booth?.day == null)
                 return;
 
@@ -107,6 +112,7 @@ namespace PapersPleaseIntegration.Patches
                 if (!awaitingNextTraveler &&
                     (noDocumentTraveller || SpeechContextPatch.IsPrisonGuardArrival(booth) ||
                      SpeechContextPatch.IsOfficerArrival(booth) ||
+                     SpeechContextPatch.IsInvestigatorArrival(booth) ||
                      SpeechContextPatch.IsEzicAgentArrival(booth)))
                     CompleteNoDocumentTraveler(booth, leaveDirection);
                 return;
@@ -578,14 +584,16 @@ namespace PapersPleaseIntegration.Patches
             }
             yield return new WaitForSecondsRealtime(0.25f);
             var giveable = booth.deskItem_testGiveable(item);
-            Plugin.Log.LogInfo($"Give back: after drag {paper.idWithIndex} wasGiven={item.get_wasGiven()}; giveable={giveable}; canGive={item.get_canGive()}; remainingDocuments={GetDocuments(booth).Count}.");
-            if (!item.get_wasGiven() &&
+            bool canGive = item.get_canGive();
+            Plugin.Log.LogInfo($"Give back: after drag {paper.idWithIndex} wasGiven={item.get_wasGiven()}; giveable={giveable}; canGive={canGive}; remainingDocuments={GetDocuments(booth).Count}.");
+            if (!canGive)
+                Plugin.Log.LogInfo($"Give back: {paper.idWithIndex} native canGive=False after drag; skipping give callback.");
+            if (!item.get_wasGiven() && canGive &&
                 (giveable == Game::play.day.booth.Giveable.YES_NOW || forceNativeGive))
             {
-                // The isolated drag does not update the normal give
-                // icon. Use the same native callback as a real drop. Special
-                // traveller items can request the callback explicitly even
-                // when they do not expose the native give icon.
+                // The isolated drag does not update the normal give icon.
+                // forceNativeGive can bypass only that icon/giveable check;
+                // it can never override the native canGive flag.
                 booth.deskItem_onGiven(item);
                 Plugin.Log.LogInfo($"Give back: invoked native deskItem_onGiven for {paper.idWithIndex}.");
             }
@@ -695,6 +703,7 @@ namespace PapersPleaseIntegration.Patches
             awaitingDocumentPointers.Clear();
             DocumentActionManager.Reset();
             StampActionManager.Reset();
+            InvestigatorActionManager.Reset();
             StartDayActionManager.Reset();
             Unregister();
             Plugin.Log.LogInfo("No-document traveller finished; waiting to call next traveller.");
@@ -717,6 +726,7 @@ namespace PapersPleaseIntegration.Patches
             // Track methods stay suppressed until a new traveler is detected.
             DocumentActionManager.Reset();
             StampActionManager.Reset();
+            InvestigatorActionManager.Reset();
             StartDayActionManager.Reset();
             Unregister();
             Plugin.Log.LogInfo("All documents given back; traveler actions unregistered. Waiting to call next traveller.");
@@ -741,7 +751,13 @@ namespace PapersPleaseIntegration.Patches
                         string.Equals(paperId, "IdentityRecord", StringComparison.OrdinalIgnoreCase);
                     bool plaquePaper = PlaqueActionManager.IsPlaquePaper(paper);
                     bool codeKeyPaper = EzicCodeKeyActionManager.IsEzicCodeKeyPaper(paper);
-                    if (!fingerprintPaper && !plaquePaper && !codeKeyPaper &&
+                    bool investigatorPaper = InvestigatorActionManager.IsPoliceItem(paper);
+                    bool businessCardPaper = BusinessCardActionManager.IsBusinessCardPaper(paper);
+                    // Investigator papers and business cards have dedicated
+                    // individual give-back actions; do not also include them
+                    // in generic completion.
+                    if (!fingerprintPaper && !plaquePaper && !codeKeyPaper && !investigatorPaper &&
+                        !businessCardPaper &&
                         (paper.def?.fromTraveler == true || StampActionManager.IsVisaDocument(paper)))
                         documents.Add(paper);
                 }
