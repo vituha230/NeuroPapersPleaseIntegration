@@ -307,9 +307,9 @@ namespace PapersPleaseIntegration.Patches
                 if (IsArskickersPaper(paper))
                 {
                     // The native plaque wall target is (89,156.5). The
-                    // pennant uses a fixed target 100 pixels farther right,
+                    // pennant uses a fixed target 50 pixels farther right,
                     // rather than deriving its position from the plaque.
-                    var pennantTarget = new Game::app.vis.PointData(189, 156.5);
+                    var pennantTarget = new Game::app.vis.PointData(139, 156.5);
                     if (trace)
                         Plugin.Log.LogInfo(
                             $"Arskickers pennant wall target: {pennantTarget.x},{pennantTarget.y}; paper={paper.idWithIndex}.");
