@@ -1130,12 +1130,14 @@ namespace PapersPleaseIntegration.Patches
                 (string.Equals(paper?.def?.id, "Passport", StringComparison.OrdinalIgnoreCase) ||
                  string.Equals(paper?.def?.id, "Pezpert", StringComparison.OrdinalIgnoreCase)))
             {
-                // Only the Inspect action for these two documents moves 50
-                // pixels right. FindInspectionTarget is shared with Check
-                // rulebook and other callers, whose positions must stay fixed.
-                target = new Game::app.vis.PointData(target.x + 50, target.y);
+                // The latest completed manual Passport drag in BepInEx ended
+                // with itemCenter=(392,198). DragWithNativeReact grabs at the
+                // item center, so use that item-centered endpoint for both
+                // documents. Do not use the manual drag's pointer/dragCurStagePos.
+                // Keep this Inspect-only; Check rulebook retains its own target.
+                target = new Game::app.vis.PointData(392, 198);
                 Plugin.Log.LogInfo(
-                    $"Inspect {paper.def?.id}: shifted default target 50 pixels right to {target.x},{target.y}.");
+                    $"Inspect {paper.def?.id}: using latest observed Passport target {target.x},{target.y}.");
             }
             if (item == null || target == null)
             {
