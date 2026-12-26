@@ -41,8 +41,9 @@ namespace PapersPleaseIntegration.Patches
     internal static class PhotoActionManager
     {
         private const string PhotoContextText = "You get a photoscan of traveller";
-        private const string CleanContextText =
-            "... nothing suspicious is visible, but need to check the other side";
+        private const string CleanContextText = "... nothing suspicious is visible";
+        private const string InitialCleanContextText =
+            CleanContextText + ", but need to check the other side";
         private const string ContrabandContextText = "You see something illegal on the photo...";
 
         private sealed class PhotoObservation
@@ -333,7 +334,9 @@ namespace PapersPleaseIntegration.Patches
             observation.LastPage = assessment.Page;
             observation.LastPageId = assessment.PageId;
             observation.InitialContextSent = true;
-            string detail = assessment.HasContraband ? ContrabandContextText : CleanContextText;
+            string detail = assessment.HasContraband
+                ? ContrabandContextText
+                : InitialCleanContextText;
             Plugin.Log.LogInfo(
                 $"Photoscan initial context prepared; day={booth.day.id}; side={assessment.Side}; " +
                 $"contraband={assessment.HasContraband}.");
