@@ -68,6 +68,7 @@ namespace PapersPleaseIntegration.Patches
             StampActionManager.Suspend();
             DetainActionManager.Suspend();
             FingerprintActionManager.Suspend();
+            PhotoActionManager.Suspend();
             GiveBackActionManager.Suspend();
             StartDayActionManager.Suspend();
             ClockActionManager.Suspend();
