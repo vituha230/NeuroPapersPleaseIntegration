@@ -30,11 +30,8 @@ public class Plugin : BasePlugin
     {
         // Plugin startup logic
         Log = base.Log;
-        no_bulletin_check = Config.Bind(
-            "Debug",
-            "no-bulletin-check",
-            false,
-            "Skip automatic bulletin page turning and expose Start day immediately.").Value;
+        // Debug flags are intentionally code-controlled, not config-overridable.
+        no_bulletin_check = false;
         Log.LogInfo($"Plugin {MyPluginInfo.PLUGIN_GUID} is loaded!");
 
         Harmony.CreateAndPatchAll(typeof(Patches.ConnectionGreetingPatch));

@@ -58,10 +58,12 @@ namespace PapersPleaseIntegration.Patches
                 return;
 
             // Rules exists during loading and the intro. Do not expose the
-            // action until the intro has cleared and this day's bulletin has
-            // appeared, matching the bulletin/day-start boundary.
+            // action until the intro has cleared, this day's bulletin has
+            // appeared, and Start day has been registered. Once the day has
+            // started, keep the action available for the rest of the day.
             if (booth?.day == null || booth.papers?.length <= 0 ||
                 booth.introRevealTextEnt?.visible != false ||
+                !StartDayActionManager.CanRegisterDayActions(booth.day.id) ||
                 FindPaper(booth, "Bulletin") == null)
             {
                 Unregister();
@@ -94,6 +96,7 @@ namespace PapersPleaseIntegration.Patches
             Game::play.day.booth.Paper rulebook)
         {
             if (ActionSuspension.IsSuspended || busy || booth?.day == null ||
+                !StartDayActionManager.CanRegisterDayActions(booth.day.id) ||
                 rulebook?.deskItem == null)
                 return;
 

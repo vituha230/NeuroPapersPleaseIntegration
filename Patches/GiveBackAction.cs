@@ -57,6 +57,8 @@ namespace PapersPleaseIntegration.Patches
         private static IntPtr trackedTravelerPointer;
         private static bool trackedTravelerHasDocuments;
         private static bool noDocumentTraveller;
+        private static Game::app.vis.PointData lastGiveBackTravelerCenter;
+        private static int lastGiveBackTargetDayId = -1;
 
         public static bool IsAwaitingNextTraveler => awaitingNextTraveler;
 
@@ -70,6 +72,14 @@ namespace PapersPleaseIntegration.Patches
         private static void TrackGiveBack(Game::play.day.booth.Booth __instance)
         {
             Track(__instance);
+        }
+
+        [HarmonyPatch(typeof(Game::play.day.booth.Booth), "deskItem_onGiven")]
+        [HarmonyPostfix]
+        private static void TrackNativeGiveBack(Game::play.day.booth.Booth __instance,
+            Game::play.day.booth.DeskItem __0)
+        {
+            RememberGiveBackTravelerCenter(__instance, __0);
         }
 
         [HarmonyPatch(typeof(Game::play.day.border.Border), "booth_onTravelerLeaves")]
@@ -165,8 +175,7 @@ namespace PapersPleaseIntegration.Patches
             IntPtr travelerPointer = booth.travelerEnt?.Pointer ?? IntPtr.Zero;
             TrackNoDocumentTraveller(booth, documents);
 
-            bool allDocumentsGiven = documents.Count == 0 || documents.TrueForAll(paper =>
-                paper.deskItem == null || paper.deskItem.get_wasGiven());
+            bool allDocumentsGiven = AreAllDocumentsReturned(documents);
             if (allDocumentsGiven && trackedTravelerHasDocuments)
                 SpeechLogActionManager.RequestReturnToCounter(booth);
 
@@ -187,6 +196,22 @@ namespace PapersPleaseIntegration.Patches
                     TryRegisterNextTraveller(booth);
                     return;
                 }
+            }
+
+            bool registeredForCurrentTraveler = registeredAction != null &&
+                registeredDayId == booth.day.id &&
+                registeredTravelerPointer == travelerPointer;
+            if (registeredForCurrentTraveler && booth.travelerEnt != null)
+            {
+                // Removing the decided passport or adding another paper must
+                // not remove the retry action while documents remain.
+                if (busy || !allDocumentsGiven)
+                    return;
+
+                // Manual native returns do not run CompleteTraveler, so clean
+                // up the action once every current document is returned.
+                Unregister();
+                return;
             }
 
             if (booth.travelerEnt == null || documents.Count == 0)
@@ -253,6 +278,24 @@ namespace PapersPleaseIntegration.Patches
             {
                 noDocumentTraveller = true;
             }
+        }
+
+        private static bool AreAllDocumentsReturned(
+            List<Game::play.day.booth.Paper> documents)
+        {
+            // This is the current booth paper list. A paper still present with
+            // no desk item may still be revealing, so do not mistake it for a
+            // returned document. Native give-back normally removes the paper;
+            // wasGiven covers the case where it remains in the list.
+            foreach (var paper in documents)
+            {
+                if (paper == null)
+                    continue;
+                var item = paper.deskItem;
+                if (item == null || !item.get_wasGiven())
+                    return false;
+            }
+            return true;
         }
 
         private static bool CanGiveBack(Game::play.day.booth.Booth booth,
@@ -379,7 +422,15 @@ namespace PapersPleaseIntegration.Patches
         {
             var documents = GetDocuments(booth);
             if (ActionSuspension.IsSuspended || busy || booth?.travelerEnt == null ||
-                awaitingNextTraveler || !CanGiveBack(booth, documents))
+                awaitingNextTraveler)
+                return;
+
+            bool canGiveBack = CanGiveBack(booth, documents);
+            bool canRetry = registeredAction != null && booth?.day != null &&
+                registeredDayId == booth.day.id &&
+                registeredTravelerPointer == booth.travelerEnt.Pointer &&
+                !AreAllDocumentsReturned(documents);
+            if (!canGiveBack && !canRetry)
                 return;
 
             walkContextApproved = IsPassportApproved(booth, documents);
@@ -436,20 +487,30 @@ namespace PapersPleaseIntegration.Patches
                 }
 
                 var remaining = GetDocuments(booth);
-                bool allGiven = remaining.Count == 0 || documents.TrueForAll(paper =>
-                    paper.deskItem == null || paper.deskItem.get_wasGiven());
+                bool allGiven = AreAllDocumentsReturned(remaining);
                 if (!allGiven)
                 {
                     // Give the native removal callback one final chance to
                     // finish before deciding that the drag sequence failed.
                     yield return new WaitForSecondsRealtime(0.75f);
                     remaining = GetDocuments(booth);
-                    allGiven = remaining.Count == 0 || documents.TrueForAll(paper =>
-                        paper.deskItem == null || paper.deskItem.get_wasGiven());
+                    allGiven = AreAllDocumentsReturned(remaining);
                 }
 
                 if (allGiven)
                 {
+                    // A native removal or a late paper addition can happen
+                    // during the final wait. Recheck before completing the
+                    // traveller or sending the all-documents context.
+                    yield return new WaitForSecondsRealtime(0.75f);
+                    var finalDocuments = GetDocuments(booth);
+                    if (!AreAllDocumentsReturned(finalDocuments))
+                    {
+                        ClearWalkContext();
+                        Plugin.Log.LogWarning($"Give back action could not confirm every document; remaining={finalDocuments.Count}.");
+                        yield break;
+                    }
+
                     // This is deliberately after the last document's drag,
                     // not at action start or after the traveller leaves.
                     NeuroContext.Support("Gave back all documents");
@@ -457,8 +518,7 @@ namespace PapersPleaseIntegration.Patches
                     SpeechLogActionManager.RequestReturnToCounter(booth);
                     Plugin.Log.LogInfo("Give back drag sequence completed; sent the give-back context.");
                     SendPendingWalkContext();
-                    yield return new WaitForSecondsRealtime(0.75f);
-                    CompleteTraveler(booth, documents, traveler?.Pointer ?? IntPtr.Zero);
+                    CompleteTraveler(booth, finalDocuments, traveler?.Pointer ?? IntPtr.Zero);
                 }
                 else
                 {
@@ -483,33 +543,17 @@ namespace PapersPleaseIntegration.Patches
             var travelerWorldPos = traveler.worldPos();
             var body = traveler.getBodyPosInWorld(travelerWorldPos) ?? travelerWorldPos;
             var itemRect = item.worldRect();
+            var travelerRect = traveler.worldRect();
             var start = item.autoUnclippedCenter();
             if (body == null || itemRect == null || start == null)
                 yield break;
 
-            var travelerRect = traveler.worldRect();
-            double travelerCenterX;
-            double travelerCenterY;
-            if (travelerRect != null && travelerRect.w > 0 && travelerRect.h > 0)
-            {
-                // worldRect is anchored at the traveler's top-left;
-                // add half its dimensions before subtracting the
-                // document's half dimensions for the drag target.
-                travelerCenterX = travelerRect.x + travelerRect.w / 2;
-                travelerCenterY = travelerRect.y + travelerRect.h / 2;
-            }
-            else
-            {
-                travelerCenterX = body.x + traveler.travelerWidth / 2;
-                travelerCenterY = body.y + traveler.travelerHeight / 2;
-            }
-            // Visually tuned handoff placement: use the traveler center
-            // directly on X. The previous top-left correction
-            // (- itemRect.w / 2 + 20) was disabled because it placed the
-            // document too far left. Adjust here if it regresses.
-            var target = new Game::app.vis.PointData(
-                travelerCenterX,// - itemRect.w / 2 + 20,
-                travelerCenterY - itemRect.h / 2);
+            var target = CalculateGiveBackTarget(traveler, body, itemRect, travelerRect);
+            if (target == null)
+                yield break;
+            lastGiveBackTravelerCenter = new Game::app.vis.PointData(
+                target.x, target.y + itemRect.h / 2);
+            lastGiveBackTargetDayId = booth.day?.id ?? -1;
             Plugin.Log.LogInfo($"Give back: dragging {paper.idWithIndex} from {Point(start)} to traveler target {Point(target)}; travelerWorld={Point(travelerWorldPos)}; travelerBody={Point(body)}; travelerRect={Rect(travelerRect)}; travelerSize={traveler.travelerWidth},{traveler.travelerHeight}; documentRect={Rect(itemRect)}; giveable={booth.deskItem_testGiveable(item)}; canGive={item.get_canGive()}.");
             var dragRoutine = DocumentActionManager.DragWithNativeReact(item, start, target);
             try
@@ -538,6 +582,89 @@ namespace PapersPleaseIntegration.Patches
             }
             yield return new WaitForSecondsRealtime(0.75f);
             Plugin.Log.LogInfo($"Give back: {paper.idWithIndex} wasGiven={item.get_wasGiven()}; finalWorld={Point(item.worldPos())}; finalRect={Rect(item.worldRect())}; remainingDocuments={GetDocuments(booth).Count}.");
+        }
+
+        private static void RememberGiveBackTravelerCenter(
+            Game::play.day.booth.Booth booth, Game::play.day.booth.DeskItem item)
+        {
+            if (booth?.day == null || item == null)
+                return;
+
+            var traveler = booth.travelerEnt;
+            if (traveler == null)
+                return;
+
+            var travelerWorldPos = traveler.worldPos();
+            var body = traveler.getBodyPosInWorld(travelerWorldPos) ?? travelerWorldPos;
+            var itemRect = item.worldRect();
+            var target = CalculateGiveBackTarget(
+                traveler, body, itemRect, traveler.worldRect());
+            if (target == null)
+                return;
+
+            lastGiveBackTravelerCenter = new Game::app.vis.PointData(
+                target.x, target.y + itemRect.h / 2);
+            lastGiveBackTargetDayId = booth.day.id;
+        }
+
+        internal static Game::app.vis.PointData GetGiveBackTarget(
+            Game::play.day.booth.Booth booth, Game::play.day.booth.Paper paper)
+        {
+            // Reuse the last normal handoff centre even after the traveller
+            // has left. Apply the current item's height just as GiveBack does.
+            if (booth?.day != null && lastGiveBackTargetDayId == booth.day.id &&
+                lastGiveBackTravelerCenter != null)
+            {
+                var rect = paper?.deskItem?.worldRect();
+                if (rect != null)
+                    return new Game::app.vis.PointData(
+                        lastGiveBackTravelerCenter.x,
+                        lastGiveBackTravelerCenter.y - rect.h / 2);
+                return lastGiveBackTravelerCenter;
+            }
+
+            var traveler = booth?.travelerEnt;
+            var item = paper?.deskItem;
+            if (traveler == null || item == null)
+                return null;
+
+            var travelerWorldPos = traveler.worldPos();
+            var body = traveler.getBodyPosInWorld(travelerWorldPos) ?? travelerWorldPos;
+            return CalculateGiveBackTarget(
+                traveler, body, item.worldRect(), traveler.worldRect());
+        }
+
+        private static Game::app.vis.PointData CalculateGiveBackTarget(
+            Game::play.day.booth.TravelerEnt traveler,
+            Game::app.vis.PointData body,
+            Game::app.vis.Rect itemRect,
+            Game::app.vis.Rect travelerRect)
+        {
+            if (traveler == null || body == null || itemRect == null)
+                return null;
+
+            double travelerCenterX;
+            double travelerCenterY;
+            if (travelerRect != null && travelerRect.w > 0 && travelerRect.h > 0)
+            {
+                // worldRect is anchored at the traveler's top-left;
+                // add half its dimensions before subtracting the
+                // document's half dimensions for the drag target.
+                travelerCenterX = travelerRect.x + travelerRect.w / 2;
+                travelerCenterY = travelerRect.y + travelerRect.h / 2;
+            }
+            else
+            {
+                travelerCenterX = body.x + traveler.travelerWidth / 2;
+                travelerCenterY = body.y + traveler.travelerHeight / 2;
+            }
+
+            // Visually tuned handoff placement: use the traveler center
+            // directly on X. The previous top-left correction
+            // (- itemRect.w / 2 + 20) was disabled because it placed the
+            // document too far left. Adjust here if it regresses.
+            return new Game::app.vis.PointData(
+                travelerCenterX, travelerCenterY - itemRect.h / 2);
         }
 
         private static void CompleteNoDocumentTraveler(Game::play.day.booth.Booth booth,

@@ -114,6 +114,13 @@ namespace PapersPleaseIntegration.Patches
                 registeredDayId == dayId && completedDayId != dayId;
         }
 
+        internal static bool CanRegisterDayActions(int dayId)
+        {
+            // Other Booth.update trackers must wait for the bulletin sequence
+            // to register Start day. Keep them available after the day starts.
+            return IsInitialStartDayActionAvailable(dayId) || IsDayStarted(dayId);
+        }
+
         internal static bool IsNextTravellerCalled(int dayId)
         {
             return nextTravellerCalledDayId == dayId;

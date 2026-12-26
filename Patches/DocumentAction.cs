@@ -209,6 +209,12 @@ namespace PapersPleaseIntegration.Patches
                 brothelHelpCounterPosition != null)
                 return;
 
+            // Do not mistake an already-inspected note for its counter
+            // position. The original counter position is needed as a fallback
+            // after the player has moved the note into the inspection zone.
+            if (IsBrothelHelpInInspectionZone(booth, paper))
+                return;
+
             var start = item.autoUnclippedCenter();
             if (start == null)
                 return;
@@ -216,9 +222,12 @@ namespace PapersPleaseIntegration.Patches
             brothelHelpCounterDayId = booth.day.id;
             brothelHelpCounterPaperPointer = paper.Pointer;
             brothelHelpCounterPosition = new Game::app.vis.PointData(start.x, start.y);
-            brothelHelpReturnRequested = false;
-            brothelHelpReturnDayId = -1;
-            brothelHelpReturnPaperPointer = IntPtr.Zero;
+            if (!brothelHelpReturnBusy)
+            {
+                brothelHelpReturnRequested = false;
+                brothelHelpReturnDayId = -1;
+                brothelHelpReturnPaperPointer = IntPtr.Zero;
+            }
             Plugin.Log.LogInfo(
                 $"BrothelHelp: remembered counter position {start.x},{start.y}; no slot required.");
         }
@@ -228,6 +237,59 @@ namespace PapersPleaseIntegration.Patches
         {
             return GetTravelerDocuments(booth).Find(paper =>
                 string.Equals(paper.def?.id, "BrothelHelp", StringComparison.OrdinalIgnoreCase));
+        }
+
+        private static bool IsBrothelHelpInInspectionZone(
+            Game::play.day.booth.Booth booth, Game::play.day.booth.Paper paper,
+            bool trace = false)
+        {
+            var item = paper?.deskItem;
+            if (booth?.day == null || item == null)
+                return false;
+
+            try
+            {
+                var layout = booth.trunk?.trunkEnv?.layout;
+                var zone = layout?.boothInnerClamp ?? layout?.boothInner;
+                var itemRect = item.worldRect();
+                if (zone != null && zone.w > 0 && zone.h > 0 &&
+                    itemRect != null && itemRect.w > 0 && itemRect.h > 0)
+                {
+                    // Layout rectangles are local to the booth. Convert both
+                    // corners before comparing with the item's world rectangle.
+                    var topLeft = new Game::app.vis.PointData(zone.x, zone.y);
+                    var bottomRight = new Game::app.vis.PointData(
+                        zone.x + zone.w, zone.y + zone.h);
+                    booth.convertLocalToWorld(topLeft);
+                    booth.convertLocalToWorld(bottomRight);
+                    double left = System.Math.Min(topLeft.x, bottomRight.x);
+                    double right = System.Math.Max(topLeft.x, bottomRight.x);
+                    double top = System.Math.Min(topLeft.y, bottomRight.y);
+                    double bottom = System.Math.Max(topLeft.y, bottomRight.y);
+                    double centerX = itemRect.x + itemRect.w / 2;
+                    double centerY = itemRect.y + itemRect.h / 2;
+                    bool inside = centerX >= left && centerX <= right &&
+                        centerY >= top && centerY <= bottom;
+                    if (trace)
+                        Plugin.Log.LogInfo(
+                            $"BrothelHelp: zone world=({left},{top})-({right},{bottom}); " +
+                            $"item center={centerX},{centerY}; inside={inside}.");
+                    return inside;
+                }
+
+                // Native placement is a useful fallback for clipped items whose
+                // world rectangle is temporarily empty during a drag.
+                bool placementInside = item.placement == Game::data.DeskItemPlacement.INNER;
+                if (trace)
+                    Plugin.Log.LogInfo(
+                        $"BrothelHelp: zone geometry unavailable; placement={item.placement}; inside={placementInside}.");
+                return placementInside;
+            }
+            catch (Exception ex)
+            {
+                Plugin.Log.LogWarning($"BrothelHelp: inspection-zone check failed: {ex.Message}");
+                return false;
+            }
         }
 
         private static void RequestBrothelHelpReturn(Game::play.day.booth.Booth booth)
@@ -241,21 +303,42 @@ namespace PapersPleaseIntegration.Patches
                 return;
 
             RememberBrothelHelpCounterPosition(booth);
+            bool inInspectionZone = IsBrothelHelpInInspectionZone(booth, paper, true);
+            Plugin.Log.LogInfo(
+                $"BrothelHelp: Call next traveller inspection-zone check={inInspectionZone}.");
+            if (!inInspectionZone)
+            {
+                Plugin.Log.LogInfo(
+                    "BrothelHelp: note is not in the inspection zone; skipping counter return.");
+                return;
+            }
             if (brothelHelpCounterPosition == null ||
                 brothelHelpCounterDayId != booth.day.id ||
                 brothelHelpCounterPaperPointer != paper.Pointer)
             {
-                Plugin.Log.LogWarning("BrothelHelp: no saved counter position is available.");
-                return;
+                // The give-back target can still provide a valid counter
+                // destination when the note was first seen already inspected.
+                Plugin.Log.LogInfo(
+                    "BrothelHelp: no saved counter position; using the give-back target when available.");
             }
 
             brothelHelpReturnRequested = true;
             brothelHelpReturnBusy = true;
             brothelHelpReturnDayId = booth.day.id;
             brothelHelpReturnPaperPointer = paper.Pointer;
-            if (MainThreadUtil.Instance == null)
-                MainThreadUtil.Setup();
-            MainThreadUtil.Instance.StartCoroutine(ReturnBrothelHelpRoutine(booth, paper));
+            try
+            {
+                if (MainThreadUtil.Instance == null)
+                    MainThreadUtil.Setup();
+                MainThreadUtil.Instance.StartCoroutine(ReturnBrothelHelpRoutine(booth, paper));
+            }
+            catch (Exception ex)
+            {
+                brothelHelpReturnRequested = false;
+                brothelHelpReturnBusy = false;
+                Plugin.Log.LogWarning($"BrothelHelp: could not start counter return: {ex.Message}");
+                return;
+            }
             Plugin.Log.LogInfo("BrothelHelp: requested return to the counter after next traveller.");
         }
 
@@ -279,7 +362,15 @@ namespace PapersPleaseIntegration.Patches
                 if (item == null)
                     yield break;
 
-                var target = brothelHelpCounterPosition;
+                // Use the normal give-back destination, shifted right so the
+                // note is dropped on the counter instead of handed to the
+                // traveller. Keep the saved position as a fallback when no
+                // give-back target is available.
+                var target = GiveBackActionManager.GetGiveBackTarget(booth, paper);
+                if (target != null)
+                    target = new Game::app.vis.PointData(target.x + 50, target.y);
+                else
+                    target = brothelHelpCounterPosition;
                 var start = item.autoUnclippedCenter();
                 if (target == null || start == null)
                     yield break;
@@ -321,6 +412,9 @@ namespace PapersPleaseIntegration.Patches
             }
             finally
             {
+                // Each Call next traveller gets a fresh attempt. In particular,
+                // a persistent BrothelHelp pointer must not block later calls.
+                brothelHelpReturnRequested = false;
                 brothelHelpReturnBusy = false;
             }
         }

@@ -221,7 +221,9 @@ namespace PapersPleaseIntegration.Patches
             try
             {
                 if (ActionSuspension.IsSuspended || sessionActive || startBusy ||
-                    booth?.day == null || booth?.inspectUi == null ||
+                    booth?.day == null ||
+                    !StartDayActionManager.CanRegisterDayActions(booth.day.id) ||
+                    booth?.inspectUi == null ||
                     booth.introRevealTextEnt?.visible != false ||
                     GiveBackActionManager.IsAwaitingNextTraveler ||
                     !CanOpenInspectionUi(booth))
@@ -254,7 +256,9 @@ namespace PapersPleaseIntegration.Patches
         internal static bool CanStart(Game::play.day.booth.Booth booth)
         {
             return !sessionActive && !startBusy && !ActionSuspension.IsSuspended &&
-                booth?.day != null && !GiveBackActionManager.IsAwaitingNextTraveler &&
+                booth?.day != null &&
+                StartDayActionManager.CanRegisterDayActions(booth.day.id) &&
+                !GiveBackActionManager.IsAwaitingNextTraveler &&
                 CanOpenInspectionUi(booth) && WebsocketConnection.Instance != null;
         }
 
@@ -655,6 +659,13 @@ namespace PapersPleaseIntegration.Patches
             string[] parts = factPath.Split('/');
             string area = parts.Length > 0 ? parts[0] : factPath;
             string field = parts.Length > 1 ? parts[parts.Length - 1] : factPath;
+
+            // The day-6 image note is exposed by the game as BrothelHelp.
+            // Use its player-facing note name in inspection choices.
+            if (string.Equals(factPath, "BrothelHelp", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(factPath, "BrothelHelp/NoteHelp", StringComparison.OrdinalIgnoreCase))
+                return "Note/NoteHelp";
+
             string friendlyField;
             switch (field)
             {
