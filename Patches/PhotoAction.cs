@@ -40,13 +40,27 @@ namespace PapersPleaseIntegration.Patches
 
     internal static class PhotoActionManager
     {
+        private const string PhotoContextText = "You get a photoscan of traveller";
+        private const string CleanContextText =
+            "... nothing suspicious is visible, but need to check the other side";
         private const string ContrabandContextText = "You see something illegal on the photo...";
 
         private sealed class PhotoObservation
         {
+            public IntPtr PaperPointer;
+            public int DayId = -1;
+            public IntPtr TravelerPointer;
             public int LastPage = int.MinValue;
             public string LastPageId;
-            public readonly HashSet<string> AnnouncedSides = new(StringComparer.OrdinalIgnoreCase);
+            public bool InitialContextSent;
+        }
+
+        private sealed class PhotoAssessment
+        {
+            public int Page;
+            public string PageId;
+            public string Side;
+            public bool HasContraband;
         }
 
         private static PhotoAction registeredAction;
@@ -89,7 +103,7 @@ namespace PapersPleaseIntegration.Patches
                 GiveBackActionManager.IsAwaitingNextTraveler;
 
             if (photo != null && IsCounterReady(photo) && !suspended)
-                TrackContraband(booth, photo, travelerPointer);
+                TrackContraband(booth, photo);
 
             if (suspended || IsBusy || photo == null || !CanFlip(booth, photo))
             {
@@ -122,7 +136,6 @@ namespace PapersPleaseIntegration.Patches
             {
                 observedDayId = dayId;
                 observedTravelerPointer = IntPtr.Zero;
-                observations.Clear();
                 ClearBusy();
                 Unregister();
             }
@@ -130,7 +143,6 @@ namespace PapersPleaseIntegration.Patches
             if (observedTravelerPointer != travelerPointer)
             {
                 observedTravelerPointer = travelerPointer;
-                observations.Clear();
                 ClearBusy();
                 Unregister();
             }
@@ -303,9 +315,41 @@ namespace PapersPleaseIntegration.Patches
             }
         }
 
-        private static void TrackContraband(Game::play.day.booth.Booth booth,
-            Game::play.day.booth.Paper paper, IntPtr travelerPointer)
+        // Search calls this when the native Photo arrives. The initial message
+        // contains the current side's result, so it does not need a second,
+        // potentially contradictory contraband-only message.
+        internal static string GetPhotoscanContext(Game::play.day.booth.Booth booth,
+            Game::play.day.booth.Paper paper)
         {
+            if (booth?.day == null || paper == null || ActionSuspension.IsSuspended ||
+                GiveBackActionManager.IsAwaitingNextTraveler || !IsCounterReady(paper))
+                return null;
+            var observation = GetObservation(booth, paper);
+            if (observation.InitialContextSent)
+                return null;
+            if (!TryEvaluatePhoto(booth, paper, out var assessment))
+                return null;
+
+            observation.LastPage = assessment.Page;
+            observation.LastPageId = assessment.PageId;
+            observation.InitialContextSent = true;
+            string detail = assessment.HasContraband ? ContrabandContextText : CleanContextText;
+            Plugin.Log.LogInfo(
+                $"Photoscan initial context prepared; day={booth.day.id}; side={assessment.Side}; " +
+                $"contraband={assessment.HasContraband}.");
+            return PhotoContextText + "\n" + detail;
+        }
+
+        private static void TrackContraband(Game::play.day.booth.Booth booth,
+            Game::play.day.booth.Paper paper)
+        {
+            // The initial photoscan message is emitted by SearchActionManager
+            // after GetPhotoscanContext succeeds. Until then, do not emit a
+            // separate hint for the same page.
+            var observation = GetObservation(booth, paper);
+            if (!observation.InitialContextSent)
+                return;
+
             int page;
             string pageId;
             try
@@ -318,34 +362,74 @@ namespace PapersPleaseIntegration.Patches
                 Plugin.Log.LogWarning($"Photo page read failed: {ex.Message}");
                 return;
             }
-            if (!observations.TryGetValue(paper.Pointer, out var observation))
-            {
-                observation = new PhotoObservation();
-                observations[paper.Pointer] = observation;
-            }
 
             if (observation.LastPage == page &&
                 string.Equals(observation.LastPageId, pageId, StringComparison.Ordinal))
                 return;
 
+            if (!TryEvaluatePhoto(booth, paper, out var assessment))
+                return;
+
+            observation.LastPage = assessment.Page;
+            observation.LastPageId = assessment.PageId;
+
+            // Every actual page change gets a fresh hint. In particular, do
+            // not suppress a clean side or a previously seen contraband side:
+            // the player may turn back and forth as often as they want.
+            string hint = assessment.HasContraband ? ContrabandContextText : CleanContextText;
+            Plugin.Log.LogInfo(
+                $"Photoscan side context sent; day={booth.day.id}; page={assessment.Page}; " +
+                $"side={assessment.Side}; contraband={assessment.HasContraband}.");
+            NeuroContext.Support(hint, false);
+        }
+
+        private static bool TryEvaluatePhoto(Game::play.day.booth.Booth booth,
+            Game::play.day.booth.Paper paper, out PhotoAssessment assessment)
+        {
+            assessment = null;
+            int page;
+            string pageId;
+            try
+            {
+                page = paper.get_page();
+                pageId = paper.get_pageId();
+            }
+            catch (Exception ex)
+            {
+                Plugin.Log.LogWarning($"Photo page read failed: {ex.Message}");
+                return false;
+            }
+
+            try
+            {
+                // Do not read a mixture of the old and new page while the
+                // native turn animation is still rebuilding inner visuals.
+                if (paper.deskItem?.autoIsAnimating() == true)
+                    return false;
+            }
+            catch (Exception)
+            {
+                return false;
+            }
+
             // A page can be visible before its inner visuals have been built.
             // Wait for the native page rather than treating an empty array as
             // proof that there is no contraband.
             if (paper.deskItem?.innerVisuals == null || paper.deskItem.innerVisuals.length == 0)
-                return;
+                return false;
 
             Game::Array inspectableArray = null;
             try
             {
                 var position = paper.get_mountPos() ?? paper.deskItem?.worldPos();
                 if (position == null)
-                    return;
+                    return false;
                 inspectableArray = paper.getInspectables(position);
             }
             catch (Exception ex)
             {
                 Plugin.Log.LogWarning($"Photo inspectable read failed: {ex.Message}");
-                return;
+                return false;
             }
 
             var paths = new List<string>();
@@ -376,36 +460,60 @@ namespace PapersPleaseIntegration.Patches
             var nativeLocations = GetNativeContrabandLocations(booth);
             bool nativeContraband = side != null && nativeLocations.Exists(location =>
                 LocationMatchesSide(location, side));
-            bool hasContraband = inspectableContraband || nativeContraband;
 
-            observation.LastPage = page;
-            observation.LastPageId = pageId;
+            // Without a side, a clean result would be ambiguous: contraband
+            // could be on the hidden side. A contraband inspectable itself is
+            // still sufficient evidence to report.
+            if (side == null && !inspectableContraband)
+                return false;
+
+            assessment = new PhotoAssessment
+            {
+                Page = page,
+                PageId = pageId,
+                Side = side,
+                HasContraband = inspectableContraband || nativeContraband
+            };
             Plugin.Log.LogInfo(
                 $"Photo objects: paper={paper.idWithIndex}; page={page}; pageId={pageId}; " +
                 $"side={side ?? "unknown"}; paths={string.Join(",", paths)}; " +
                 $"contrabandInspectable={inspectableContraband}; nativeContraband={nativeContraband}; " +
                 $"nativeLocations={string.Join(",", nativeLocations)}.");
+            return true;
+        }
 
-            string announcementSide = side ?? (inspectableContraband ? "visible" : null);
-            if (!hasContraband || announcementSide == null ||
-                !observation.AnnouncedSides.Add(announcementSide))
-                return;
-
-            Plugin.Log.LogInfo(
-                $"Photoscan contraband context sent; day={booth.day.id}; side={announcementSide}.");
-            NeuroContext.Support(ContrabandContextText, false);
+        private static PhotoObservation GetObservation(
+            Game::play.day.booth.Booth booth, Game::play.day.booth.Paper paper)
+        {
+            IntPtr paperPointer = paper.Pointer;
+            int dayId = booth.day.id;
+            IntPtr travelerPointer = GetTravelerPointer(booth);
+            if (!observations.TryGetValue(paperPointer, out var observation) ||
+                observation.PaperPointer != paperPointer || observation.DayId != dayId ||
+                observation.TravelerPointer != travelerPointer)
+            {
+                observation = new PhotoObservation
+                {
+                    PaperPointer = paperPointer,
+                    DayId = dayId,
+                    TravelerPointer = travelerPointer
+                };
+                observations[paperPointer] = observation;
+            }
+            return observation;
         }
 
         private static string GetPhotoSide(Game::play.day.booth.Paper paper,
             string pageId, List<string> paths)
         {
-            if (!string.IsNullOrWhiteSpace(pageId))
+            string resolvedPageId = GetPageDefinitionId(paper) ?? pageId;
+            if (!string.IsNullOrWhiteSpace(resolvedPageId))
             {
-                if (pageId.IndexOf("back", StringComparison.OrdinalIgnoreCase) >= 0 &&
-                    pageId.IndexOf("front", StringComparison.OrdinalIgnoreCase) < 0)
+                if (resolvedPageId.IndexOf("back", StringComparison.OrdinalIgnoreCase) >= 0 &&
+                    resolvedPageId.IndexOf("front", StringComparison.OrdinalIgnoreCase) < 0)
                     return "back";
-                if (pageId.IndexOf("front", StringComparison.OrdinalIgnoreCase) >= 0 &&
-                    pageId.IndexOf("back", StringComparison.OrdinalIgnoreCase) < 0)
+                if (resolvedPageId.IndexOf("front", StringComparison.OrdinalIgnoreCase) >= 0 &&
+                    resolvedPageId.IndexOf("back", StringComparison.OrdinalIgnoreCase) < 0)
                     return "front";
             }
 
@@ -426,6 +534,23 @@ namespace PapersPleaseIntegration.Patches
             if (backLink != frontLink)
                 return backLink ? "front" : "back";
             return null;
+        }
+
+        private static string GetPageDefinitionId(Game::play.day.booth.Paper paper)
+        {
+            try
+            {
+                int pageIndex = paper.get_page();
+                var pages = paper.def?.pages;
+                if (pages == null || pageIndex < 0 || pageIndex >= pages.length)
+                    return null;
+                var page = ((Il2CppObjectBase)pages.__get(pageIndex)).Cast<Game::data.Page>();
+                return string.IsNullOrWhiteSpace(page?.id) ? null : page.id;
+            }
+            catch (Exception)
+            {
+                return null;
+            }
         }
 
         private static List<string> GetNativeContrabandLocations(
