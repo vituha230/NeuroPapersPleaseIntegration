@@ -628,9 +628,14 @@ namespace PapersPleaseIntegration.Patches
         {
             if (WebsocketConnection.Instance != null)
             {
-                NeuroActionHandler.UnregisterActions(inspectActions.ToArray());
-                NeuroActionHandler.UnregisterActions(turnActions.ToArray());
-                NeuroActionHandler.UnregisterActions(giveActions.ToArray());
+                // NeuroSDK sends an actions/unregister message even for an
+                // empty array. Avoid empty messages on every tracker update.
+                if (inspectActions.Count > 0)
+                    NeuroActionHandler.UnregisterActions(inspectActions.ToArray());
+                if (turnActions.Count > 0)
+                    NeuroActionHandler.UnregisterActions(turnActions.ToArray());
+                if (giveActions.Count > 0)
+                    NeuroActionHandler.UnregisterActions(giveActions.ToArray());
             }
             inspectActions.Clear();
             turnActions.Clear();

@@ -1231,7 +1231,7 @@ namespace PapersPleaseIntegration.Patches
 
         private static void UnregisterAll()
         {
-            if (WebsocketConnection.Instance != null)
+            if (registeredActions.Count > 0 && WebsocketConnection.Instance != null)
                 NeuroActionHandler.UnregisterActions(registeredActions.ToArray());
             registeredActions.Clear();
         }
