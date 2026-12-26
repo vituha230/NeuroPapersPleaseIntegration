@@ -97,13 +97,15 @@ namespace PapersPleaseIntegration.Patches
             if (booth?.day == null)
                 return;
 
+            SpeechContextPatch.NotifyTravelerLeft(booth);
             Plugin.Log.LogInfo(
                 $"Native traveler leave callback: day={booth.day.id}; documents={GetDocuments(booth).Count}; " +
                 $"awaitingNext={awaitingNextTraveler}; walkPending={walkContextPending}; noDocument={noDocumentTraveller}.");
 
             if (!walkContextPending)
             {
-                if (!awaitingNextTraveler && noDocumentTraveller)
+                if (!awaitingNextTraveler &&
+                    (noDocumentTraveller || SpeechContextPatch.IsPrisonGuardArrival(booth)))
                     CompleteNoDocumentTraveler(booth, leaveDirection);
                 return;
             }
@@ -126,17 +128,18 @@ namespace PapersPleaseIntegration.Patches
             // it, but keep the context order: give-back first, walking second.
             walkContextObserved = true;
             walkContextLeaveDirection = leaveDirection;
-            SendPendingWalkContext();
+            SendPendingWalkContext(booth);
         }
 
-        private static void SendPendingWalkContext()
+        private static void SendPendingWalkContext(Game::play.day.booth.Booth booth)
         {
             if (!walkContextPending || !walkContextObserved || !giveBackContextSent)
                 return;
 
+            string speaker = SpeechContextPatch.GetDepartureSpeakerName(booth);
             string context = walkContextApproved
-                ? "Traveller walks through"
-                : "Traveller walks away";
+                ? speaker + " walks through"
+                : speaker + " walks away";
             NeuroContext.Support(context);
             Plugin.Log.LogInfo(
                 $"Traveller leave context: {context}; approval={(walkContextApproved ? "approved" : "denied")}; " +
@@ -518,7 +521,7 @@ namespace PapersPleaseIntegration.Patches
                     giveBackContextSent = true;
                     SpeechLogActionManager.RequestReturnToCounter(booth);
                     Plugin.Log.LogInfo("Give back drag sequence completed; sent the give-back context.");
-                    SendPendingWalkContext();
+                    SendPendingWalkContext(booth);
                     CompleteTraveler(booth, finalDocuments, traveler?.Pointer ?? IntPtr.Zero);
                 }
                 else
@@ -676,9 +679,11 @@ namespace PapersPleaseIntegration.Patches
         {
             noDocumentTraveller = false;
             trackedTravelerHasDocuments = true;
-            NeuroContext.Support("Traveller walks away");
+            string speaker = SpeechContextPatch.GetDepartureSpeakerName(booth);
+            string context = speaker + " walks away";
+            NeuroContext.Support(context);
             Plugin.Log.LogInfo(
-                $"No-document traveller leave context: Traveller walks away; nativeLeaveDirection={leaveDirection}.");
+                $"No-document traveller leave context: {context}; nativeLeaveDirection={leaveDirection}.");
 
             awaitingNextTraveler = true;
             awaitingDayId = booth.day?.id ?? -1;

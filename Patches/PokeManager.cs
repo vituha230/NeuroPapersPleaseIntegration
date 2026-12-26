@@ -30,6 +30,8 @@ namespace PapersPleaseIntegration.Patches
         private static double disabledSince;
         private static int timeoutOverrideDayId = -1;
         private static bool timeoutOverrideNextCalled;
+        private static int guardDialogueDayId = -1;
+        private static bool guardDialogueActive;
 
         [HarmonyPatch(typeof(Game::play.day.border.Border), "update")]
         [HarmonyPostfix]
@@ -38,16 +40,23 @@ namespace PapersPleaseIntegration.Patches
             int dayId = __instance?.booth?.day?.id ?? -1;
             if (trackedDayId != dayId)
             {
+                if (guardDialogueDayId >= 0 && guardDialogueDayId != dayId)
+                {
+                    guardDialogueActive = false;
+                    guardDialogueDayId = -1;
+                }
                 trackedDayId = dayId;
                 ResetTimeout();
             }
 
             bool suspended = ActionSuspension.IsSuspended;
             bool dayActive = IsDayActive(dayId);
+            bool guardDialogue = IsGuardDialogueActive(dayId);
             bool nextCalled = dayId >= 0 && StartDayActionManager.IsNextTravellerCalled(dayId);
-            bool naturalAvailable = dayId >= 0 && !suspended && ShouldPokeNatural(dayId);
+            bool naturalAvailable = dayId >= 0 && !suspended && !guardDialogue &&
+                ShouldPokeNatural(dayId);
 
-            if (suspended || !dayActive || naturalAvailable)
+            if (suspended || !dayActive || naturalAvailable || guardDialogue)
             {
                 ResetTimeout();
             }
@@ -78,8 +87,42 @@ namespace PapersPleaseIntegration.Patches
                 }
             }
 
-            bool timeoutAvailable = timeoutOverrideDayId == dayId && dayActive && !suspended;
-            Sync(dayId >= 0 && !suspended && (naturalAvailable || timeoutAvailable), dayId);
+            bool timeoutAvailable = timeoutOverrideDayId == dayId && dayActive &&
+                !suspended && !guardDialogue;
+            Sync(dayId >= 0 && !suspended && !guardDialogue &&
+                (naturalAvailable || timeoutAvailable), dayId);
+        }
+
+        private static bool IsGuardDialogueActive(int dayId)
+        {
+            return guardDialogueActive && guardDialogueDayId == dayId;
+        }
+
+        internal static void SetGuardDialogueActive(int dayId, bool active)
+        {
+            if (dayId < 0)
+                active = false;
+
+            bool wasActive = guardDialogueActive;
+            int previousDayId = guardDialogueDayId;
+            bool changed = active ? (!wasActive || previousDayId != dayId) : wasActive;
+            if (active)
+            {
+                guardDialogueDayId = dayId;
+                guardDialogueActive = true;
+            }
+            else
+            {
+                guardDialogueActive = false;
+                guardDialogueDayId = -1;
+            }
+
+            if (!changed)
+                return;
+
+            Plugin.Log.LogInfo($"Guard dialogue poke state: day={dayId}; active={active}.");
+            if (active || wasActive)
+                Sync(false, dayId);
         }
 
         private static void ResetTimeout()
@@ -163,6 +206,9 @@ namespace PapersPleaseIntegration.Patches
 
         private static bool ShouldPoke(int dayId)
         {
+            if (IsGuardDialogueActive(dayId))
+                return false;
+
             // Rulebook, inspection, day-end, and border-event forces all use
             // ActionSuspension while their forced message owns the player.
             if (ActionSuspension.IsSuspended)
@@ -179,7 +225,7 @@ namespace PapersPleaseIntegration.Patches
 
         private static bool ShouldPokeNatural(int dayId)
         {
-            if (dayId < 0)
+            if (dayId < 0 || IsGuardDialogueActive(dayId))
                 return false;
 
             if (StartDayActionManager.IsInitialStartDayActionAvailable(dayId))

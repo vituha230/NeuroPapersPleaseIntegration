@@ -45,6 +45,10 @@ namespace PapersPleaseIntegration.Patches
         {
             if (string.IsNullOrWhiteSpace(id))
                 return "document";
+            if (EzicActionManager.IsSpyDocsFakeId(id))
+                return "fake spy docs";
+            if (EzicActionManager.IsSpyDocsId(id))
+                return "spy docs";
             if (EzicActionManager.IsEzicNoteId(id))
                 return "Ezic Note";
             if (EzicActionManager.IsEzicGridId(id))
@@ -89,6 +93,10 @@ namespace PapersPleaseIntegration.Patches
         private static readonly HashSet<IntPtr> counterPaperPointersSeen = new();
         private static readonly HashSet<string> nativeAddedPaperIds = new();
         private static int counterTrackingDayId = -1;
+        private static readonly HashSet<IntPtr> dayStartPaperPointers = new();
+        private static readonly HashSet<string> dayStartPaperIds = new();
+        private static int dayStartTrackingDayId = -1;
+        private static bool dayStartPaperPointersCaptured;
         private static bool additionalContextPending;
         private static double additionalContextStartedAt;
         private static double additionalContextReadySince = -1;
@@ -117,6 +125,7 @@ namespace PapersPleaseIntegration.Patches
             if (__instance?.day == null || __0 == null)
                 return;
 
+            RememberDayStartPapers(__instance);
             ResetCounterTrackingForDay(__instance.day.id);
             for (int i = 0; i < __0.length; i++)
             {
@@ -485,8 +494,10 @@ namespace PapersPleaseIntegration.Patches
                     bool isBrothelHelp = string.Equals(paperId, "BrothelHelp",
                         StringComparison.OrdinalIgnoreCase);
                     bool isEzic = EzicActionManager.IsEzicPaper(paper);
+                    bool isSpyDocs = EzicActionManager.IsSpyDocsPaper(paper);
                     bool includeThis = !isHint && !isCitation && !isFingerprintBlank && !isIdentityRecord &&
-                        (isEzic ? includeEzic :
+                        (isSpyDocs ? includeAdditional :
+                         isEzic ? includeEzic :
                          (paper.def?.fromTraveler == true || paper.def?.id == "Passport" ||
                           string.Equals(paper.def?.id, "Pezpert", StringComparison.OrdinalIgnoreCase) ||
                           string.Equals(paper.def?.id, "VisaSlip", StringComparison.OrdinalIgnoreCase) ||
@@ -530,6 +541,7 @@ namespace PapersPleaseIntegration.Patches
             if (booth?.day == null || booth.papers?.length <= 0)
                 return;
 
+            RememberDayStartPapers(booth);
             var documents = GetTravelerDocuments(booth, true, true);
             IntPtr travelerPointer = booth.engine?.env?.traveler?.Pointer ?? IntPtr.Zero;
             if (travelerPointer == IntPtr.Zero)
@@ -566,8 +578,7 @@ namespace PapersPleaseIntegration.Patches
                 // message. Native traveller data still identifies the arrival,
                 // so remember readiness for the poke window instead of waiting
                 // forever for a document message that will never arrive.
-                var initialPapers = booth.engine?.env?.traveler?.initialPaperIds;
-                if (booth.travelerEnt != null && initialPapers != null &&
+                if (booth.travelerEnt != null &&
                     StartDayActionManager.IsDayStarted(booth.day.id) &&
                     GetInitialPaperIds(booth).Count == 0)
                     travellerReadyDayId = booth.day.id;
@@ -575,7 +586,7 @@ namespace PapersPleaseIntegration.Patches
             }
             if (!arrivalContextPending)
             {
-                TrackAdditionalItems(documents);
+                TrackAdditionalItems(booth, documents);
                 return;
             }
 
@@ -608,6 +619,7 @@ namespace PapersPleaseIntegration.Patches
             // Once its pointer has been seen, do not announce it again merely
             // because it is a traveller-origin document or has a known def ID.
             arrivalDocuments = arrivalDocuments.FindAll(paper =>
+                !WasPresentAtDayStart(booth, paper) &&
                 !counterPaperPointersSeen.Contains(paper.Pointer) &&
                 (IsTravellerOriginPaper(paper) || IsNativeAddedPaper(paper) ||
                  !WasItemAnnounced(paper)));
@@ -618,7 +630,9 @@ namespace PapersPleaseIntegration.Patches
             if (arrivalDocuments.Count == 0 && allExpectedPapersPresent)
             {
                 arrivalContextPending = false;
-                TrackAdditionalItems(documents);
+                if (initialPaperIds.Count == 0)
+                    travellerReadyDayId = booth.day.id;
+                TrackAdditionalItems(booth, documents);
                 return;
             }
 
@@ -673,12 +687,14 @@ namespace PapersPleaseIntegration.Patches
         }
 
         private static void TrackAdditionalItems(
+            Game::play.day.booth.Booth booth,
             List<Game::play.day.booth.Paper> documents)
         {
             // A native addition can be a replacement document of a type that
             // was already announced after interrogation. Do not suppress it
             // merely because the definition ID is already in announcedItemIds.
             var newPapers = documents.FindAll(paper =>
+                !WasPresentAtDayStart(booth, paper) &&
                 !announcedArrivalPapers.Contains(paper.Pointer) &&
                 !counterPaperPointersSeen.Contains(paper.Pointer) &&
                 (IsNativeAddedPaper(paper) || !WasItemAnnounced(paper)));
@@ -735,10 +751,99 @@ namespace PapersPleaseIntegration.Patches
             Plugin.Log.LogInfo($"Additional traveller item context sent: {list}; timeoutFallback={timeoutFallback}.");
         }
 
+        private static void RememberDayStartPapers(Game::play.day.booth.Booth booth)
+        {
+            if (booth?.day == null || booth.papers == null)
+                return;
+
+            int dayId = booth.day.id;
+            if (dayStartTrackingDayId != dayId)
+            {
+                dayStartTrackingDayId = dayId;
+                dayStartPaperPointers.Clear();
+                dayStartPaperIds.Clear();
+                dayStartPaperPointersCaptured = false;
+            }
+
+            bool dayStarted = StartDayActionManager.IsDayStarted(dayId);
+            bool travelerPresent = booth.engine?.env?.traveler != null ||
+                booth.travelerEnt?.traveler != null;
+            bool firstArrivalTracked = arrivalDayId == dayId;
+
+            // Capture counter papers before the first traveller arrives. Once
+            // the arrival is tracked, new traveller documents must not be
+            // mistaken for items that lingered from the previous day.
+            if (!dayStarted || (!travelerPresent && !firstArrivalTracked))
+            {
+                bool wasCaptured = dayStartPaperPointersCaptured;
+                var node = booth.papers.h;
+                for (int i = 0; node != null && i < 40; i++)
+                {
+                    try
+                    {
+                        var paper = ((Il2CppObjectBase)node.item).Cast<Game::play.day.booth.Paper>();
+                        if (paper != null)
+                        {
+                            dayStartPaperPointers.Add(paper.Pointer);
+                            if (!string.IsNullOrWhiteSpace(paper.def?.id))
+                                dayStartPaperIds.Add(paper.def.id);
+                            if (!string.IsNullOrWhiteSpace(paper.idWithIndex))
+                                dayStartPaperIds.Add(paper.idWithIndex);
+                        }
+                    }
+                    catch (Exception)
+                    {
+                    }
+                    node = node.next;
+                }
+                if (booth.papers.length > 0)
+                    dayStartPaperPointersCaptured = true;
+                if (!wasCaptured && dayStartPaperPointersCaptured)
+                    Plugin.Log.LogInfo($"Day-start paper snapshot: day={dayId}; papers={dayStartPaperPointers.Count}.");
+            }
+
+            CaptureNativeDayStartPaperIds(booth);
+        }
+
+        private static void CaptureNativeDayStartPaperIds(Game::play.day.booth.Booth booth)
+        {
+            var ids = booth?.stayingPaperIdsAtStart;
+            if (ids == null)
+                return;
+
+            for (int i = 0; i < ids.length && i < 100; i++)
+            {
+                string id = ids.__get(i)?.ToString();
+                if (!string.IsNullOrWhiteSpace(id))
+                    dayStartPaperIds.Add(id);
+            }
+        }
+
+        private static bool WasPresentAtDayStart(
+            Game::play.day.booth.Booth booth, Game::play.day.booth.Paper paper)
+        {
+            if (paper == null)
+                return false;
+
+            RememberDayStartPapers(booth);
+            if (dayStartPaperPointers.Contains(paper.Pointer))
+                return true;
+            if (dayStartPaperPointersCaptured)
+                return false;
+
+            // Fallback for a direct load where no pre-arrival update was
+            // observed. Pointer tracking is preferred whenever it is available
+            // so a genuinely new paper with the same definition is not hidden.
+            string id = ItemId(paper);
+            return (!string.IsNullOrWhiteSpace(id) && dayStartPaperIds.Contains(id)) ||
+                (!string.IsNullOrWhiteSpace(paper.def?.id) &&
+                 dayStartPaperIds.Contains(paper.def.id));
+        }
+
         private static bool IsTravellerOriginPaper(Game::play.day.booth.Paper paper)
         {
             return paper.def?.fromTraveler == true || paper.def?.id == "Passport" ||
-                EzicActionManager.IsEzicPaper(paper) ||
+                EzicActionManager.IsEzicPaper(paper) || EzicActionManager.IsSpyDocsPaper(paper) ||
                 string.Equals(paper.def?.id, "Pezpert", StringComparison.OrdinalIgnoreCase) ||
                 string.Equals(paper.def?.id, "VisaSlip", StringComparison.OrdinalIgnoreCase) ||
                 string.Equals(paper.def?.id, "Fingerprints", StringComparison.OrdinalIgnoreCase) ||
@@ -942,6 +1047,10 @@ namespace PapersPleaseIntegration.Patches
 
         public static void Start(Game::play.day.booth.Booth booth, Game::play.day.booth.Paper paper)
         {
+            // Spy documents are give-only traveller items; never fall back to
+            // the generic document inspection action for them.
+            if (EzicActionManager.IsSpyDocsPaper(paper))
+                return;
             bool reusable = IsReusableInspection(paper);
             bool isLateBrothelHelp = string.Equals(paper?.def?.id, "BrothelHelp",
                 StringComparison.OrdinalIgnoreCase);

@@ -16,7 +16,9 @@ namespace PapersPleaseIntegration.Patches
     {
         Card,
         Note,
-        Grid
+        Grid,
+        SpyDocs,
+        SpyDocsFake
     }
 
     internal sealed class EzicAction : NeuroAction
@@ -47,12 +49,16 @@ namespace PapersPleaseIntegration.Patches
             ? $"Return the {FriendlyName(kind)} to the traveller."
             : $"Turn the {FriendlyName(kind)} to its other side.";
 
-        private static string FriendlyName(EzicItemKind kind)
+        internal static string FriendlyName(EzicItemKind kind)
         {
             if (kind == EzicItemKind.Note)
                 return "Ezic Note";
             if (kind == EzicItemKind.Grid)
                 return "Ezic Code Grid";
+            if (kind == EzicItemKind.SpyDocsFake)
+                return "fake spy docs";
+            if (kind == EzicItemKind.SpyDocs)
+                return "spy docs";
             return "Ezic Card";
         }
 
@@ -79,8 +85,8 @@ namespace PapersPleaseIntegration.Patches
 
     internal static class EzicActionManager
     {
-        private const string FrontContext = "It says Ezic...";
-        private const string BackContext = "Corman Drex";
+        private const string FrontContext = "It says: Ezic...";
+        private const string BackContext = "It says: Corman Drex";
 
         private static readonly List<DocumentAction> inspectActions = new();
         private static readonly List<EzicAction> turnActions = new();
@@ -101,6 +107,9 @@ namespace PapersPleaseIntegration.Patches
         private static DateTime busyUntil = DateTime.MinValue;
         private static string pendingTurnLink;
         private static readonly Dictionary<string, Game::app.vis.PointData> ezicCounterPositions = new();
+        // A spy document belongs to the traveller who brought it. Keep the
+        // owner so a lingering paper is not offered to the next traveller.
+        private static readonly Dictionary<IntPtr, IntPtr> spyDocsOwners = new();
         private static bool ezicReturnRequested;
         private static bool ezicReturnBusy;
         private static int ezicReturnDayId = -1;
@@ -141,6 +150,34 @@ namespace PapersPleaseIntegration.Patches
                 (IsEzicId(paper.def?.id) || IsEzicId(paper.idWithIndex));
         }
 
+        internal static bool IsSpyDocsFakeId(string id)
+        {
+            return !string.IsNullOrWhiteSpace(id) &&
+                (id.StartsWith("SpyDocsFake", StringComparison.OrdinalIgnoreCase) ||
+                 id.StartsWith("FakeSpyDocs", StringComparison.OrdinalIgnoreCase));
+        }
+
+        internal static bool IsSpyDocsId(string id)
+        {
+            if (string.IsNullOrWhiteSpace(id) || IsSpyDocsFakeId(id))
+                return false;
+            return id.StartsWith("SpyDocs", StringComparison.OrdinalIgnoreCase) ||
+                id.StartsWith("SpyDocument", StringComparison.OrdinalIgnoreCase);
+        }
+
+        internal static bool IsSpyDocsFakePaper(Game::play.day.booth.Paper paper)
+        {
+            return paper != null &&
+                (IsSpyDocsFakeId(paper.def?.id) || IsSpyDocsFakeId(paper.idWithIndex));
+        }
+
+        internal static bool IsSpyDocsPaper(Game::play.day.booth.Paper paper)
+        {
+            return paper != null &&
+                (IsSpyDocsId(paper.def?.id) || IsSpyDocsId(paper.idWithIndex) ||
+                 IsSpyDocsFakePaper(paper));
+        }
+
         internal static bool IsEzicCardPaper(Game::play.day.booth.Paper paper)
         {
             return paper != null &&
@@ -161,6 +198,10 @@ namespace PapersPleaseIntegration.Patches
 
         internal static EzicItemKind GetKind(Game::play.day.booth.Paper paper)
         {
+            if (IsSpyDocsFakePaper(paper))
+                return EzicItemKind.SpyDocsFake;
+            if (IsSpyDocsPaper(paper))
+                return EzicItemKind.SpyDocs;
             if (IsEzicNotePaper(paper))
                 return EzicItemKind.Note;
             if (IsEzicGridPaper(paper))
@@ -223,6 +264,7 @@ namespace PapersPleaseIntegration.Patches
                 ClearBusy();
                 UnregisterAll();
                 ezicCounterPositions.Clear();
+                spyDocsOwners.Clear();
                 ezicReturnRequested = false;
                 ezicReturnBusy = false;
                 observedDayId = -1;
@@ -255,10 +297,24 @@ namespace PapersPleaseIntegration.Patches
             if (WebsocketConnection.Instance == null)
                 return;
 
+            IntPtr currentTravelerPointer = GetTravelerPointer(booth);
             foreach (var paper in papers)
             {
                 EzicItemKind kind = GetKind(paper);
-                if (paper.deskItem != null)
+                bool giveOnly = IsSpyDocsPaper(paper);
+                if (giveOnly)
+                {
+                    IntPtr owner;
+                    if (!spyDocsOwners.TryGetValue(paper.Pointer, out owner) || owner == IntPtr.Zero)
+                        spyDocsOwners[paper.Pointer] = currentTravelerPointer;
+                    else if (currentTravelerPointer != IntPtr.Zero && owner != currentTravelerPointer)
+                    {
+                        UnregisterPaperActions(giveActions, paper.Pointer);
+                        continue;
+                    }
+                }
+
+                if (paper.deskItem != null && !giveOnly)
                 {
                     if (!inspectActions.Exists(action => action.PaperPointer == paper.Pointer))
                         RegisterInspect(booth, paper);
@@ -303,6 +359,7 @@ namespace PapersPleaseIntegration.Patches
                 ClearBusy();
                 UnregisterAll();
                 ezicCounterPositions.Clear();
+                spyDocsOwners.Clear();
             }
             else if (travelerChanged)
             {
@@ -330,7 +387,7 @@ namespace PapersPleaseIntegration.Patches
                 {
                     var paper = ((Il2CppObjectBase)node.item)
                         .Cast<Game::play.day.booth.Paper>();
-                    if (IsEzicPaper(paper))
+                    if (IsEzicPaper(paper) || IsSpyDocsPaper(paper))
                         papers.Add(paper);
                 }
                 catch (Exception)
@@ -643,7 +700,7 @@ namespace PapersPleaseIntegration.Patches
                 if (MainThreadUtil.Instance == null)
                     MainThreadUtil.Setup();
                 MainThreadUtil.Instance.StartCoroutine(GiveBackRoutine(booth, paper));
-                Plugin.Log.LogInfo($"Ezic Card: individual give-back started; paper={paper.idWithIndex}.");
+                Plugin.Log.LogInfo($"{EzicAction.FriendlyName(GetKind(paper))}: individual give-back started; paper={paper.idWithIndex}.");
             }
             catch (Exception ex)
             {
@@ -682,9 +739,7 @@ namespace PapersPleaseIntegration.Patches
                 bool given = item == null || item.get_wasGiven() || !IsPaperInBooth(booth, paper);
                 if (given)
                 {
-                    string itemName = GetKind(paper) == EzicItemKind.Note
-                        ? "Ezic Note"
-                        : "Ezic Card";
+                    string itemName = EzicAction.FriendlyName(GetKind(paper));
                     NeuroContext.Support($"Gave {itemName} to traveller", false);
                 }
                 else
@@ -873,6 +928,8 @@ namespace PapersPleaseIntegration.Patches
 
             foreach (var paper in FindEzicPapers(booth))
             {
+                if (IsSpyDocsPaper(paper))
+                    continue;
                 try
                 {
                     var item = paper?.deskItem;
@@ -904,7 +961,7 @@ namespace PapersPleaseIntegration.Patches
             {
                 try
                 {
-                    return paper?.deskItem != null &&
+                    return !IsSpyDocsPaper(paper) && paper?.deskItem != null &&
                         DocumentActionManager.IsPaperInInspectionZone(booth, paper);
                 }
                 catch (Exception)
