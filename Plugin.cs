@@ -16,7 +16,7 @@ public class Plugin : BasePlugin
     public static bool debug_mode = true;
 
     // Debug day selection on the load screen. Set to 0 to use the latest save.
-    public static int debug_start_day = 5;
+    public static int debug_start_day = 1;
 
     // Inspection mode: send context without automatic button input.
     // Set to false to restore the automatic game-start sequence.

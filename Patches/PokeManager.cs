@@ -20,18 +20,79 @@ namespace PapersPleaseIntegration.Patches
             "[Do something]"
         };
 
+        private const float DisabledTimeoutSeconds = 30f;
         private static readonly System.Random Random = new System.Random();
         private static int activeDayId = -1;
         private static int generation;
         private static bool running;
+        private static int trackedDayId = -1;
+        private static int disabledDayId = -1;
+        private static double disabledSince;
+        private static int timeoutOverrideDayId = -1;
+        private static bool timeoutOverrideNextCalled;
 
         [HarmonyPatch(typeof(Game::play.day.border.Border), "update")]
         [HarmonyPostfix]
         private static void TrackBorder(Game::play.day.border.Border __instance)
         {
             int dayId = __instance?.booth?.day?.id ?? -1;
-            bool available = dayId >= 0 && ShouldPoke(dayId);
-            Sync(available, dayId);
+            if (trackedDayId != dayId)
+            {
+                trackedDayId = dayId;
+                ResetTimeout();
+            }
+
+            bool suspended = ActionSuspension.IsSuspended;
+            bool dayActive = IsDayActive(dayId);
+            bool nextCalled = dayId >= 0 && StartDayActionManager.IsNextTravellerCalled(dayId);
+            bool naturalAvailable = dayId >= 0 && !suspended && ShouldPokeNatural(dayId);
+
+            if (suspended || !dayActive || naturalAvailable)
+            {
+                ResetTimeout();
+            }
+            else
+            {
+                // A new next-traveller call starts a fresh disabled period.
+                // If the call was already present when the backup fired, keep
+                // the override instead of repeatedly restarting the timer.
+                if (timeoutOverrideDayId == dayId &&
+                    nextCalled != timeoutOverrideNextCalled)
+                {
+                    ResetTimeout();
+                }
+
+                if (timeoutOverrideDayId != dayId)
+                {
+                    if (disabledDayId != dayId)
+                    {
+                        disabledDayId = dayId;
+                        disabledSince = Time.realtimeSinceStartup;
+                    }
+                    else if (Time.realtimeSinceStartup - disabledSince >= DisabledTimeoutSeconds)
+                    {
+                        timeoutOverrideDayId = dayId;
+                        timeoutOverrideNextCalled = nextCalled;
+                        Plugin.Log.LogInfo($"Poke timeout: re-enabling pokes on day {dayId} after {DisabledTimeoutSeconds:0}s without an active force.");
+                    }
+                }
+            }
+
+            bool timeoutAvailable = timeoutOverrideDayId == dayId && dayActive && !suspended;
+            Sync(dayId >= 0 && !suspended && (naturalAvailable || timeoutAvailable), dayId);
+        }
+
+        private static void ResetTimeout()
+        {
+            disabledDayId = -1;
+            disabledSince = -1;
+            timeoutOverrideDayId = -1;
+            timeoutOverrideNextCalled = false;
+        }
+
+        private static bool IsDayActive(int dayId)
+        {
+            return dayId >= 0 && StartDayActionManager.IsDayStarted(dayId);
         }
 
         private static void Sync(bool available, int dayId)
@@ -107,12 +168,28 @@ namespace PapersPleaseIntegration.Patches
             if (ActionSuspension.IsSuspended)
                 return false;
 
+            // The backup is restricted to an active day. It keeps the loop
+            // alive after the disabled timeout without affecting menu or
+            // day-end states.
+            if (timeoutOverrideDayId == dayId && IsDayActive(dayId))
+                return true;
+
+            return ShouldPokeNatural(dayId);
+        }
+
+        private static bool ShouldPokeNatural(int dayId)
+        {
+            if (dayId < 0)
+                return false;
+
             if (StartDayActionManager.IsInitialStartDayActionAvailable(dayId))
                 return true;
 
             // Once the traveller arrival message has been sent, poke while
-            // the traveller is processed and until Call next traveller is
-            // used. A new arrival clears that marker for the next window.
+            // the traveller is processed. Calling next traveller ends this
+            // window only after that traveller was fully processed; a stale
+            // action must not suppress pokes while work is still remaining.
+            // A new arrival clears the marker for the next window.
             return DocumentActionManager.IsTravellerReady(dayId) &&
                 !StartDayActionManager.IsNextTravellerCalled(dayId);
         }

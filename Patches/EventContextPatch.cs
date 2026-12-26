@@ -413,7 +413,9 @@ namespace PapersPleaseIntegration.Patches
                 return;
 
             Plugin.Log.LogInfo($"Event context: {text}");
-            NeuroContext.Support(text);
+            // Game events must interrupt the normal silent-context flow so
+            // the AI receives them immediately and pokes are rescheduled.
+            NeuroContext.Support(text, false);
         }
 
         private static void ResetIfNewDay(int dayId)

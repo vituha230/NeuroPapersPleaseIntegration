@@ -60,6 +60,11 @@ namespace PapersPleaseIntegration.Patches
 
         public static bool IsAwaitingNextTraveler => awaitingNextTraveler;
 
+        internal static bool IsTravellerFullyProcessed(int dayId)
+        {
+            return awaitingNextTraveler && awaitingDayId == dayId;
+        }
+
         [HarmonyPatch(typeof(Game::play.day.booth.Booth), "update")]
         [HarmonyPostfix]
         private static void TrackGiveBack(Game::play.day.booth.Booth __instance)

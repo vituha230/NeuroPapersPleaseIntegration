@@ -98,8 +98,9 @@ namespace PapersPleaseIntegration.Patches
             // appropriate next-traveller action after manual play and forces.
             activeBorder = __instance;
             completedDayId = __instance.booth.day.id;
-            if (GiveBackActionManager.IsAwaitingNextTraveler || registeredNextTraveller)
-                nextTravellerCalledDayId = __instance.booth.day.id;
+            int dayId = __instance.booth.day.id;
+            if (GiveBackActionManager.IsTravellerFullyProcessed(dayId))
+                nextTravellerCalledDayId = dayId;
         }
 
         internal static bool IsDayStarted(int dayId)
@@ -227,7 +228,8 @@ namespace PapersPleaseIntegration.Patches
         public static void CompleteNextTraveller(int dayId)
         {
             completedDayId = dayId;
-            nextTravellerCalledDayId = dayId;
+            if (GiveBackActionManager.IsTravellerFullyProcessed(dayId))
+                nextTravellerCalledDayId = dayId;
             Unregister();
             Plugin.Log.LogInfo("Call next traveller action completed and unregistered.");
         }
