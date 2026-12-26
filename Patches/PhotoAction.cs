@@ -421,34 +421,29 @@ namespace PapersPleaseIntegration.Patches
             if (paper.deskItem?.innerVisuals == null || paper.deskItem.innerVisuals.length == 0)
                 return false;
 
-            Game::Array inspectableArray = null;
-            try
-            {
-                var position = paper.get_mountPos() ?? paper.deskItem?.worldPos();
-                if (position == null)
-                    return false;
-                inspectableArray = paper.getInspectables(position);
-            }
-            catch (Exception ex)
-            {
-                Plugin.Log.LogWarning($"Photo inspectable read failed: {ex.Message}");
-                return false;
-            }
-
             var paths = new List<string>();
+            var pathSet = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             bool inspectableContraband = false;
-            if (inspectableArray != null)
+            string worldPositionDescription = "unavailable";
+
+            void AddInspectables(Game::Array array, bool photoOnly)
             {
-                for (int i = 0; i < inspectableArray.length; i++)
+                if (array == null)
+                    return;
+                for (int i = 0; i < array.length; i++)
                 {
                     try
                     {
-                        var inspectable = ((Il2CppObjectBase)inspectableArray[i])
+                        var inspectable = ((Il2CppObjectBase)array[i])
                             .Cast<Game::play.day.booth.Inspectable>();
                         string path = inspectable?.factPath;
                         if (string.IsNullOrWhiteSpace(path))
                             continue;
-                        paths.Add(path);
+                        if (photoOnly &&
+                            !path.StartsWith("Photo", StringComparison.OrdinalIgnoreCase))
+                            continue;
+                        if (pathSet.Add(path))
+                            paths.Add(path);
                         if (path.IndexOf("contraband", StringComparison.OrdinalIgnoreCase) >= 0)
                             inspectableContraband = true;
                     }
@@ -459,8 +454,52 @@ namespace PapersPleaseIntegration.Patches
                 }
             }
 
+            // get_mountPos is the dock/mount position, not necessarily the
+            // counter position. Paper.getInspectables needs the actual world
+            // position used by the visible desk item to expose inner objects.
+            try
+            {
+                var worldPosition = paper.deskItem?.worldPos();
+                if (worldPosition != null)
+                {
+                    worldPositionDescription = $"{worldPosition.x},{worldPosition.y}";
+                    AddInspectables(paper.getInspectables(worldPosition), false);
+                }
+            }
+            catch (Exception ex)
+            {
+                Plugin.Log.LogWarning($"Photo counter inspectable read failed: {ex.Message}");
+            }
+
+            // Keep the old mount-position path as a fallback for papers that
+            // are temporarily mounted rather than on the counter.
+            if (paths.Count <= 1)
+            {
+                try
+                {
+                    var mountPosition = paper.get_mountPos();
+                    if (mountPosition != null)
+                        AddInspectables(paper.getInspectables(mountPosition), false);
+                }
+                catch (Exception ex)
+                {
+                    Plugin.Log.LogWarning($"Photo mount inspectable read failed: {ex.Message}");
+                }
+            }
+
+            // The booth's visible-inspection list can contain contraband
+            // objects even when the paper-level call returns only its root.
+            try
+            {
+                AddInspectables(booth.getAllVisibleInspectables(null), true);
+            }
+            catch (Exception ex)
+            {
+                Plugin.Log.LogWarning($"Photo visible inspectable read failed: {ex.Message}");
+            }
+
             string side = GetPhotoSide(paper, pageId, paths);
-            var nativeLocations = GetNativeContrabandLocations(booth);
+            var nativeLocations = GetNativeContrabandLocations(booth, paper);
             bool nativeContraband = side != null && nativeLocations.Exists(location =>
                 LocationMatchesSide(location, side));
 
@@ -479,7 +518,7 @@ namespace PapersPleaseIntegration.Patches
             };
             Plugin.Log.LogInfo(
                 $"Photo objects: paper={paper.idWithIndex}; page={page}; pageId={pageId}; " +
-                $"side={side ?? "unknown"}; paths={string.Join(",", paths)}; " +
+                $"side={side ?? "unknown"}; position={worldPositionDescription}; paths={string.Join(",", paths)}; " +
                 $"contrabandInspectable={inspectableContraband}; nativeContraband={nativeContraband}; " +
                 $"nativeLocations={string.Join(",", nativeLocations)}.");
             return true;
@@ -557,10 +596,11 @@ namespace PapersPleaseIntegration.Patches
         }
 
         private static List<string> GetNativeContrabandLocations(
-            Game::play.day.booth.Booth booth)
+            Game::play.day.booth.Booth booth, Game::play.day.booth.Paper paper)
         {
             var locations = new List<string>();
-            var traveler = booth?.engine?.env?.traveler ?? booth?.travelerEnt?.traveler;
+            var traveler = paper?.boothEnv?.traveler ?? booth?.engine?.env?.traveler ??
+                booth?.travelerEnt?.traveler;
             var map = traveler?.contrabands;
             if (map?._keys == null || map.vals == null)
                 return locations;
@@ -603,6 +643,11 @@ namespace PapersPleaseIntegration.Patches
         {
             if (string.IsNullOrWhiteSpace(location))
                 return false;
+            // BodyLib uses short native location IDs for the back legs;
+            // their corresponding images are ContrabandBackLegL/R.
+            if (string.Equals(location.Trim(), "legl", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(location.Trim(), "legr", StringComparison.OrdinalIgnoreCase))
+                return string.Equals(side, "back", StringComparison.OrdinalIgnoreCase);
             if (string.Equals(side, "back", StringComparison.OrdinalIgnoreCase))
                 return location.IndexOf("back", StringComparison.OrdinalIgnoreCase) >= 0 &&
                     location.IndexOf("front", StringComparison.OrdinalIgnoreCase) < 0;
