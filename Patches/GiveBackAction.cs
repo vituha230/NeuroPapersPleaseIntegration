@@ -749,7 +749,7 @@ namespace PapersPleaseIntegration.Patches
                     bool fingerprintPaper = string.Equals(paperId, "FingerprintsBlank",
                         StringComparison.OrdinalIgnoreCase) ||
                         string.Equals(paperId, "IdentityRecord", StringComparison.OrdinalIgnoreCase);
-                    bool plaquePaper = PlaqueActionManager.IsPlaquePaper(paper);
+                    bool plaquePaper = PlaqueActionManager.IsWallPaper(paper);
                     bool codeKeyPaper = EzicCodeKeyActionManager.IsEzicCodeKeyPaper(paper);
                     bool investigatorPaper = InvestigatorActionManager.IsPoliceItem(paper);
                     bool businessCardPaper = BusinessCardActionManager.IsBusinessCardPaper(paper);

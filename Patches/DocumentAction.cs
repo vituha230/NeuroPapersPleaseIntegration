@@ -70,6 +70,8 @@ namespace PapersPleaseIntegration.Patches
                 return "Diplomatic Authorization";
             if (string.Equals(id, "WorkPermit", StringComparison.OrdinalIgnoreCase))
                 return "Work Permit";
+            if (PlaqueActionManager.IsArskickersId(id))
+                return "Arskickers Team Pennant";
             if (string.Equals(id, "BrothelHelp", StringComparison.OrdinalIgnoreCase))
                 return "note";
             if (string.Equals(id, "VisaSlip", StringComparison.OrdinalIgnoreCase))
@@ -200,6 +202,7 @@ namespace PapersPleaseIntegration.Patches
                 // Business cards share one dedicated give action rather than
                 // creating an inspection action for every card.
                 if (BusinessCardActionManager.IsBusinessCardPaper(paper) ||
+                    PlaqueActionManager.IsArskickersPaper(paper) ||
                     handledPapers.Contains(paper.Pointer) || busyPapers.Contains(paper.Pointer) ||
                     registeredActions.Exists(action => action.PaperPointer == paper.Pointer))
                     continue;
@@ -511,11 +514,11 @@ namespace PapersPleaseIntegration.Patches
                     bool isEzic = EzicActionManager.IsEzicPaper(paper);
                     bool isInvestigatorItem = InvestigatorActionManager.IsPoliceItem(paper);
                     bool isSpyDocs = EzicActionManager.IsSpyDocsPaper(paper);
-                    bool isPlaque = PlaqueActionManager.IsPlaquePaper(paper);
+                    bool isWallItem = PlaqueActionManager.IsWallPaper(paper);
                     bool isEzicCodeKey = EzicCodeKeyActionManager.IsEzicCodeKeyPaper(paper);
                     bool includeThis = !isHint && !isCitation && !isFingerprintBlank && !isIdentityRecord &&
                         (isEzicCodeKey ? includeAdditional :
-                         isPlaque ? includeAdditional :
+                         isWallItem ? includeAdditional :
                          isSpyDocs ? includeAdditional :
                          isEzic ? includeEzic :
                          (isInvestigatorItem || paper.def?.fromTraveler == true || paper.def?.id == "Passport" ||
@@ -864,7 +867,7 @@ namespace PapersPleaseIntegration.Patches
                 InvestigatorActionManager.IsPoliceItem(paper) ||
                 EzicActionManager.IsEzicPaper(paper) || EzicActionManager.IsSpyDocsPaper(paper) ||
                 EzicCodeKeyActionManager.IsEzicCodeKeyPaper(paper) ||
-                PlaqueActionManager.IsPlaquePaper(paper) ||
+                PlaqueActionManager.IsWallPaper(paper) ||
                 string.Equals(paper.def?.id, "Pezpert", StringComparison.OrdinalIgnoreCase) ||
                 string.Equals(paper.def?.id, "VisaSlip", StringComparison.OrdinalIgnoreCase) ||
                 string.Equals(paper.def?.id, "Fingerprints", StringComparison.OrdinalIgnoreCase) ||
@@ -1034,6 +1037,8 @@ namespace PapersPleaseIntegration.Patches
                 return investigatorName;
             if (EzicCodeKeyActionManager.IsEzicCodeKeyId(id))
                 return "Ezic Code Key";
+            if (PlaqueActionManager.IsArskickersId(id))
+                return "Arskickers Team Pennant";
             if (PlaqueActionManager.IsPlaqueId(id))
                 return "plaque";
             if (EzicActionManager.IsEzicNoteId(id))
@@ -1081,7 +1086,7 @@ namespace PapersPleaseIntegration.Patches
             // actions; never fall back to the generic inspection action.
             if (BusinessCardActionManager.IsBusinessCardPaper(paper) ||
                 EzicCodeKeyActionManager.IsEzicCodeKeyPaper(paper) ||
-                EzicActionManager.IsSpyDocsPaper(paper) || PlaqueActionManager.IsPlaquePaper(paper))
+                EzicActionManager.IsSpyDocsPaper(paper) || PlaqueActionManager.IsWallPaper(paper))
                 return;
             bool reusable = IsReusableInspection(paper);
             bool isLateBrothelHelp = string.Equals(paper?.def?.id, "BrothelHelp",
@@ -1121,6 +1126,17 @@ namespace PapersPleaseIntegration.Patches
         {
             var item = paper.deskItem;
             var target = FindInspectionTarget(booth, paper);
+            if (target != null &&
+                (string.Equals(paper?.def?.id, "Passport", StringComparison.OrdinalIgnoreCase) ||
+                 string.Equals(paper?.def?.id, "Pezpert", StringComparison.OrdinalIgnoreCase)))
+            {
+                // Only the Inspect action for these two documents moves 50
+                // pixels right. FindInspectionTarget is shared with Check
+                // rulebook and other callers, whose positions must stay fixed.
+                target = new Game::app.vis.PointData(target.x + 50, target.y);
+                Plugin.Log.LogInfo(
+                    $"Inspect {paper.def?.id}: shifted default target 50 pixels right to {target.x},{target.y}.");
+            }
             if (item == null || target == null)
             {
                 Plugin.Log.LogWarning($"Inspect {paper.def?.id}: inspection target or desk item is unavailable.");

@@ -63,6 +63,9 @@ namespace PapersPleaseIntegration.Patches
             speakerIsEzicAgent = !speakerIsPrisonGuard && !speakerIsOfficer &&
                 !speakerIsInvestigator && dayId >= 0 && IsEzicAgent(__instance.day, traveler);
             prisonGuardName = null;
+            // Day 13's military person is already known to the player.
+            if (dayId == 13 && speakerIsPrisonGuard)
+                prisonGuardName = "Calensk";
             PokeManager.SetGuardDialogueActive(dayId, speakerIsPrisonGuard);
             PokeManager.SetOfficerDialogueActive(dayId, speakerIsOfficer || speakerIsInvestigator);
             if (speakerIsPrisonGuard)
@@ -86,9 +89,13 @@ namespace PapersPleaseIntegration.Patches
             if (speakerDayId == booth.day.id && speakerIsOfficer)
                 return "Officer";
             if (speakerDayId == booth.day.id && speakerIsPrisonGuard)
+            {
+                if (booth.day.id == 13 && string.IsNullOrWhiteSpace(prisonGuardName))
+                    return "Calensk";
                 return string.IsNullOrWhiteSpace(prisonGuardName)
                     ? "Military Person"
                     : prisonGuardName;
+            }
             if ((speakerDayId == booth.day.id && speakerIsEzicAgent) ||
                 (traveler != null && IsEzicAgent(booth.day, traveler)))
                 return "Ezic Agent";
@@ -245,6 +252,8 @@ namespace PapersPleaseIntegration.Patches
                         $"Prison guard speech detected: day={dayId}; specId={traveler?.specId}.");
                 }
                 speakerIsPrisonGuard = true;
+                if (dayId == 13 && string.IsNullOrWhiteSpace(prisonGuardName))
+                    prisonGuardName = "Calensk";
                 PokeManager.SetGuardDialogueActive(dayId, true);
             }
 

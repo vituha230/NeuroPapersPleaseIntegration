@@ -26,15 +26,21 @@ namespace PapersPleaseIntegration.Patches
 
         internal IntPtr PaperPointer => paper.Pointer;
 
-        public override string Name => "hang plaque on the wall";
-        protected override string Description => "Hang the plaque on the wall.";
+        public override string Name => PlaqueActionManager.IsArskickersPaper(paper)
+            ? "hang on wall"
+            : "hang plaque on the wall";
+        protected override string Description => PlaqueActionManager.IsArskickersPaper(paper)
+            ? "Hang the Arskickers Team Pennant on the wall."
+            : "Hang the plaque on the wall.";
         protected override JsonSchema Schema => null;
 
         protected override ExecutionResult Validate(ActionJData actionData)
         {
             return PlaqueActionManager.CanHang(booth, paper)
                 ? ExecutionResult.Success("Processing...")
-                : ExecutionResult.Failure("The plaque is not currently available for this action.");
+                : ExecutionResult.Failure(PlaqueActionManager.IsArskickersPaper(paper)
+                    ? "The Arskickers Team Pennant is not currently available for this action."
+                    : "The plaque is not currently available for this action.");
         }
 
         protected override void Execute()
@@ -67,6 +73,23 @@ namespace PapersPleaseIntegration.Patches
         {
             return paper != null &&
                 (IsPlaqueId(paper.def?.id) || IsPlaqueId(paper.idWithIndex));
+        }
+
+        internal static bool IsArskickersId(string id)
+        {
+            return !string.IsNullOrWhiteSpace(id) &&
+                id.StartsWith("Arskickers", StringComparison.OrdinalIgnoreCase);
+        }
+
+        internal static bool IsArskickersPaper(Game::play.day.booth.Paper paper)
+        {
+            return paper != null &&
+                (IsArskickersId(paper.def?.id) || IsArskickersId(paper.idWithIndex));
+        }
+
+        internal static bool IsWallPaper(Game::play.day.booth.Paper paper)
+        {
+            return IsPlaquePaper(paper) || IsArskickersPaper(paper);
         }
 
         [HarmonyPatch(typeof(Game::play.day.booth.Booth), "update")]
@@ -108,7 +131,7 @@ namespace PapersPleaseIntegration.Patches
                 try
                 {
                     var paper = ((Il2CppObjectBase)node.item).Cast<Game::play.day.booth.Paper>();
-                    if (IsPlaquePaper(paper) && CanHang(booth, paper))
+                    if (IsWallPaper(paper) && CanHang(booth, paper))
                         eligible.Add(paper);
                 }
                 catch (Exception)
@@ -224,7 +247,9 @@ namespace PapersPleaseIntegration.Patches
                     $"Plaque hang finished: onWall={onWall}; placement={item.placement}; reveal={item.reveal}; " +
                     $"world={item.worldPos()?.x},{item.worldPos()?.y}; paper={paper.idWithIndex}.");
                 if (onWall)
-                    NeuroContext.Support("Plaque hung on the wall", false);
+                    NeuroContext.Support(IsArskickersPaper(paper)
+                        ? "Arskickers Team Pennant hung on the wall"
+                        : "Plaque hung on the wall", false);
                 else
                     Plugin.Log.LogWarning("Plaque is not on the wall yet; the action can be retried.");
             }
@@ -279,6 +304,18 @@ namespace PapersPleaseIntegration.Patches
         {
             try
             {
+                if (IsArskickersPaper(paper))
+                {
+                    // The native plaque wall target is (89,156.5). The
+                    // pennant uses a fixed target 100 pixels farther right,
+                    // rather than deriving its position from the plaque.
+                    var pennantTarget = new Game::app.vis.PointData(189, 156.5);
+                    if (trace)
+                        Plugin.Log.LogInfo(
+                            $"Arskickers pennant wall target: {pennantTarget.x},{pennantTarget.y}; paper={paper.idWithIndex}.");
+                    return pennantTarget;
+                }
+
                 var layout = booth.trunk?.trunkEnv?.layout;
                 var area = layout?.wallMountArea ?? layout?.wall;
                 if (area == null)
