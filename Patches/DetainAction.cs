@@ -165,7 +165,7 @@ namespace PapersPleaseIntegration.Patches
 
             if (ActionSuspension.IsSuspended || detainRequested ||
                 booth.introRevealTextEnt?.visible != false ||
-                GiveBackActionManager.IsAwaitingNextTraveler || !CanDetain(booth))
+                IsBlockedByGiveBack(booth) || !CanDetain(booth))
             {
                 Unregister();
                 return;
@@ -194,8 +194,7 @@ namespace PapersPleaseIntegration.Patches
         internal static bool CanDetain(Game::play.day.booth.Booth booth)
         {
             if (booth?.day == null || detainRequested ||
-                ActionSuspension.IsSuspended ||
-                GiveBackActionManager.IsAwaitingNextTraveler)
+                ActionSuspension.IsSuspended || IsBlockedByGiveBack(booth))
                 return false;
 
             var traveler = GetTraveler(booth);
@@ -217,6 +216,16 @@ namespace PapersPleaseIntegration.Patches
                 Plugin.Log.LogWarning($"Detain availability check failed: {ex.Message}");
                 return false;
             }
+        }
+
+        private static bool IsBlockedByGiveBack(Game::play.day.booth.Booth booth)
+        {
+            // A denied traveller can refuse to leave after the documents have
+            // been returned. The native engine then enables Resist/Detain while
+            // the give-back tracker is waiting for the next traveller. That is
+            // an active detention choice, not a normal completed visit.
+            return GiveBackActionManager.IsAwaitingNextTraveler &&
+                booth?.engine?.wantResist != true;
         }
 
         internal static void Start(Game::play.day.booth.Booth booth)

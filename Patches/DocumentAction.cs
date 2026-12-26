@@ -495,8 +495,10 @@ namespace PapersPleaseIntegration.Patches
                         StringComparison.OrdinalIgnoreCase);
                     bool isEzic = EzicActionManager.IsEzicPaper(paper);
                     bool isSpyDocs = EzicActionManager.IsSpyDocsPaper(paper);
+                    bool isPlaque = PlaqueActionManager.IsPlaquePaper(paper);
                     bool includeThis = !isHint && !isCitation && !isFingerprintBlank && !isIdentityRecord &&
-                        (isSpyDocs ? includeAdditional :
+                        (isPlaque ? includeAdditional :
+                         isSpyDocs ? includeAdditional :
                          isEzic ? includeEzic :
                          (paper.def?.fromTraveler == true || paper.def?.id == "Passport" ||
                           string.Equals(paper.def?.id, "Pezpert", StringComparison.OrdinalIgnoreCase) ||
@@ -668,7 +670,7 @@ namespace PapersPleaseIntegration.Patches
             if (string.IsNullOrWhiteSpace(list))
                 return;
 
-            SendArrivalContext(arrivalDocuments);
+            SendArrivalContext(booth, arrivalDocuments);
             travellerReadyDayId = booth.day.id;
             foreach (var paper in arrivalDocuments)
             {
@@ -741,7 +743,7 @@ namespace PapersPleaseIntegration.Patches
             if (string.IsNullOrWhiteSpace(list))
                 return;
 
-            SendArrivalContext(newPapers);
+            SendArrivalContext(booth, newPapers);
             foreach (var paper in newPapers)
             {
                 announcedArrivalPapers.Add(paper.Pointer);
@@ -844,6 +846,7 @@ namespace PapersPleaseIntegration.Patches
         {
             return paper.def?.fromTraveler == true || paper.def?.id == "Passport" ||
                 EzicActionManager.IsEzicPaper(paper) || EzicActionManager.IsSpyDocsPaper(paper) ||
+                PlaqueActionManager.IsPlaquePaper(paper) ||
                 string.Equals(paper.def?.id, "Pezpert", StringComparison.OrdinalIgnoreCase) ||
                 string.Equals(paper.def?.id, "VisaSlip", StringComparison.OrdinalIgnoreCase) ||
                 string.Equals(paper.def?.id, "Fingerprints", StringComparison.OrdinalIgnoreCase) ||
@@ -990,13 +993,15 @@ namespace PapersPleaseIntegration.Patches
             return string.Equals(paper?.def?.id, "VisaSlip", StringComparison.OrdinalIgnoreCase);
         }
 
-        private static void SendArrivalContext(List<Game::play.day.booth.Paper> papers)
+        private static void SendArrivalContext(Game::play.day.booth.Booth booth,
+            List<Game::play.day.booth.Paper> papers)
         {
             var otherPapers = papers.FindAll(paper => !IsVisaSlip(paper));
             if (otherPapers.Count > 0)
             {
                 string list = string.Join(", ", otherPapers.ConvertAll(ArrivalDocumentName));
-                NeuroContext.Support($"Traveller put {list} on the counter", false);
+                string speaker = SpeechContextPatch.GetArrivalSpeakerName(booth);
+                NeuroContext.Support($"{speaker} put {list} on the counter", false);
             }
 
             if (papers.Exists(IsVisaSlip))
@@ -1006,6 +1011,8 @@ namespace PapersPleaseIntegration.Patches
         private static string ArrivalDocumentName(Game::play.day.booth.Paper paper)
         {
             string id = paper.def?.id;
+            if (PlaqueActionManager.IsPlaqueId(id))
+                return "plaque";
             if (EzicActionManager.IsEzicNoteId(id))
                 return "Ezic Note";
             if (EzicActionManager.IsEzicGridId(id))
@@ -1047,16 +1054,16 @@ namespace PapersPleaseIntegration.Patches
 
         public static void Start(Game::play.day.booth.Booth booth, Game::play.day.booth.Paper paper)
         {
-            // Spy documents are give-only traveller items; never fall back to
-            // the generic document inspection action for them.
-            if (EzicActionManager.IsSpyDocsPaper(paper))
+            // Spy documents and plaques have dedicated actions; never fall
+            // back to the generic document inspection action for them.
+            if (EzicActionManager.IsSpyDocsPaper(paper) || PlaqueActionManager.IsPlaquePaper(paper))
                 return;
             bool reusable = IsReusableInspection(paper);
             bool isLateBrothelHelp = string.Equals(paper?.def?.id, "BrothelHelp",
                 StringComparison.OrdinalIgnoreCase);
             bool isEzic = EzicActionManager.IsEzicPaper(paper);
             if (ActionSuspension.IsSuspended || paper?.deskItem == null ||
-                busyPapers.Contains(paper.Pointer) ||
+                busyPapers.Contains(paper.Pointer) || IsDragInProgress ||
                 (!reusable && handledPapers.Contains(paper.Pointer)) ||
                 (GiveBackActionManager.IsAwaitingNextTraveler && !isLateBrothelHelp && !isEzic))
                 return;

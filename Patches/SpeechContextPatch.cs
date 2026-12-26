@@ -15,6 +15,7 @@ namespace PapersPleaseIntegration.Patches
         private static int speakerDayId = -1;
         private static IntPtr speakerTravelerPointer = IntPtr.Zero;
         private static bool speakerIsPrisonGuard;
+        private static bool speakerIsOfficer;
         private static string prisonGuardName;
 
         [HarmonyPatch(typeof(Game::play.day.BoothEngine), "speak")]
@@ -42,16 +43,22 @@ namespace PapersPleaseIntegration.Patches
             speakerDayId = dayId;
             speakerTravelerPointer = traveler?.Pointer ?? IntPtr.Zero;
             speakerIsPrisonGuard = dayId >= 0 && IsPrisonGuard(__instance.day, traveler);
+            speakerIsOfficer = !speakerIsPrisonGuard && dayId >= 0 &&
+                IsOfficer(__instance.day, traveler);
             prisonGuardName = null;
             PokeManager.SetGuardDialogueActive(dayId, speakerIsPrisonGuard);
             if (speakerIsPrisonGuard)
                 Plugin.Log.LogInfo($"Prison guard arrival: day={dayId}; specId={traveler?.specId}.");
+            else if (speakerIsOfficer)
+                Plugin.Log.LogInfo($"Officer arrival: day={dayId}; specId={traveler?.specId}.");
         }
 
         internal static string GetDepartureSpeakerName(Game::play.day.booth.Booth booth)
         {
             if (booth?.day == null)
                 return "Traveller";
+            if (speakerDayId == booth.day.id && speakerIsOfficer)
+                return "Officer";
             if (speakerDayId == booth.day.id && speakerIsPrisonGuard)
                 return string.IsNullOrWhiteSpace(prisonGuardName)
                     ? "Military Person"
@@ -63,6 +70,24 @@ namespace PapersPleaseIntegration.Patches
         {
             return booth?.day != null && speakerDayId == booth.day.id &&
                 speakerIsPrisonGuard;
+        }
+
+        internal static bool IsOfficerArrival(Game::play.day.booth.Booth booth)
+        {
+            return booth?.day != null && speakerDayId == booth.day.id &&
+                speakerIsOfficer;
+        }
+
+        internal static string GetArrivalSpeakerName(Game::play.day.booth.Booth booth)
+        {
+            if (booth?.day == null)
+                return "Traveller";
+
+            var traveler = booth.engine?.env?.traveler ?? booth.travelerEnt?.traveler;
+            if ((speakerDayId == booth.day.id && speakerIsOfficer) ||
+                (traveler != null && IsOfficer(booth.day, traveler)))
+                return "Officer";
+            return "Traveller";
         }
 
         internal static void NotifyTravelerLeft(Game::play.day.booth.Booth booth)
@@ -140,6 +165,7 @@ namespace PapersPleaseIntegration.Patches
                 speakerDayId = dayId;
                 speakerTravelerPointer = travelerPointer;
                 speakerIsPrisonGuard = false;
+                speakerIsOfficer = false;
                 prisonGuardName = null;
             }
             else if (travelerPointer != IntPtr.Zero)
@@ -158,6 +184,16 @@ namespace PapersPleaseIntegration.Patches
                 PokeManager.SetGuardDialogueActive(dayId, true);
             }
 
+            if (!speakerIsPrisonGuard && IsOfficer(day, traveler))
+            {
+                if (!speakerIsOfficer)
+                    Plugin.Log.LogInfo(
+                        $"Officer speech detected: day={dayId}; specId={traveler?.specId}.");
+                speakerIsOfficer = true;
+            }
+
+            if (speakerIsOfficer)
+                return "Officer";
             if (!speakerIsPrisonGuard)
                 return "Traveller";
 
@@ -195,6 +231,26 @@ namespace PapersPleaseIntegration.Patches
             catch (Exception ex)
             {
                 Plugin.Log.LogWarning($"Could not inspect native prison-guard state: {ex.Message}");
+                return false;
+            }
+        }
+
+        private static bool IsOfficer(Game::play.day.Day day,
+            Game::play.day.Traveler traveler)
+        {
+            string specId = traveler?.specId;
+            if (!string.IsNullOrWhiteSpace(specId))
+                return specId.StartsWith("BOSS", StringComparison.OrdinalIgnoreCase);
+
+            try
+            {
+                string nextId = day?.getNextTravelerId();
+                return traveler == null && nextId != null &&
+                    nextId.StartsWith("BOSS", StringComparison.OrdinalIgnoreCase);
+            }
+            catch (Exception ex)
+            {
+                Plugin.Log.LogWarning($"Could not inspect native officer state: {ex.Message}");
                 return false;
             }
         }

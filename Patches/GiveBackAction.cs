@@ -105,7 +105,8 @@ namespace PapersPleaseIntegration.Patches
             if (!walkContextPending)
             {
                 if (!awaitingNextTraveler &&
-                    (noDocumentTraveller || SpeechContextPatch.IsPrisonGuardArrival(booth)))
+                    (noDocumentTraveller || SpeechContextPatch.IsPrisonGuardArrival(booth) ||
+                     SpeechContextPatch.IsOfficerArrival(booth)))
                     CompleteNoDocumentTraveler(booth, leaveDirection);
                 return;
             }
@@ -737,7 +738,8 @@ namespace PapersPleaseIntegration.Patches
                     bool fingerprintPaper = string.Equals(paperId, "FingerprintsBlank",
                         StringComparison.OrdinalIgnoreCase) ||
                         string.Equals(paperId, "IdentityRecord", StringComparison.OrdinalIgnoreCase);
-                    if (!fingerprintPaper &&
+                    bool plaquePaper = PlaqueActionManager.IsPlaquePaper(paper);
+                    if (!fingerprintPaper && !plaquePaper &&
                         (paper.def?.fromTraveler == true || StampActionManager.IsVisaDocument(paper)))
                         documents.Add(paper);
                 }
