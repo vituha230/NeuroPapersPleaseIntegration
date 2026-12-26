@@ -45,6 +45,10 @@ namespace PapersPleaseIntegration.Patches
         {
             if (string.IsNullOrWhiteSpace(id))
                 return "document";
+            if (EzicActionManager.IsEzicNoteId(id))
+                return "Ezic Note";
+            if (EzicActionManager.IsEzicGridId(id))
+                return "Ezic Code Grid";
             if (EzicActionManager.IsEzicId(id))
                 return "Ezic Card";
             if (string.Equals(id, "EntryTicket", StringComparison.OrdinalIgnoreCase))
@@ -897,6 +901,10 @@ namespace PapersPleaseIntegration.Patches
         private static string ArrivalDocumentName(Game::play.day.booth.Paper paper)
         {
             string id = paper.def?.id;
+            if (EzicActionManager.IsEzicNoteId(id))
+                return "Ezic Note";
+            if (EzicActionManager.IsEzicGridId(id))
+                return "Ezic Code Grid";
             if (EzicActionManager.IsEzicId(id))
                 return "Ezic Card";
             switch (id)

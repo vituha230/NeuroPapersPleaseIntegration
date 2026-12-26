@@ -12,29 +12,49 @@ using UnityEngine;
 
 namespace PapersPleaseIntegration.Patches
 {
+    internal enum EzicItemKind
+    {
+        Card,
+        Note,
+        Grid
+    }
+
     internal sealed class EzicAction : NeuroAction
     {
         private readonly Game::play.day.booth.Booth booth;
         private readonly Game::play.day.booth.Paper paper;
         private readonly bool giveBack;
+        private readonly EzicItemKind kind;
 
         public EzicAction(Game::play.day.booth.Booth booth,
-            Game::play.day.booth.Paper paper, bool giveBack)
+            Game::play.day.booth.Paper paper, bool giveBack,
+            EzicItemKind kind = EzicItemKind.Card)
         {
             this.booth = booth;
             this.paper = paper;
             this.giveBack = giveBack;
+            this.kind = kind;
         }
 
         internal IntPtr PaperPointer => paper.Pointer;
+        internal EzicItemKind ItemKind => kind;
 
         public override string Name => giveBack
-            ? "Give Ezic Card to traveller"
-            : "Turn the Ezic Card";
+            ? $"Give {FriendlyName(kind)} to traveller"
+            : $"Turn the {FriendlyName(kind)}";
 
         protected override string Description => giveBack
-            ? "Return the Ezic Card to the traveller."
-            : "Turn the Ezic Card to its other side.";
+            ? $"Return the {FriendlyName(kind)} to the traveller."
+            : $"Turn the {FriendlyName(kind)} to its other side.";
+
+        private static string FriendlyName(EzicItemKind kind)
+        {
+            if (kind == EzicItemKind.Note)
+                return "Ezic Note";
+            if (kind == EzicItemKind.Grid)
+                return "Ezic Code Grid";
+            return "Ezic Card";
+        }
 
         protected override JsonSchema Schema => null;
 
@@ -45,7 +65,7 @@ namespace PapersPleaseIntegration.Patches
                 : EzicActionManager.CanTurn(booth, paper);
             return available
                 ? ExecutionResult.Success("Processing...")
-                : ExecutionResult.Failure("The Ezic Card is not currently available for this action.");
+                : ExecutionResult.Failure($"The {FriendlyName(kind)} is not currently available for this action.");
         }
 
         protected override void Execute()
@@ -77,18 +97,42 @@ namespace PapersPleaseIntegration.Patches
         private static int busyFromPage = int.MinValue;
         private static string busyFromPageId;
         private static bool busyTurnToBack;
+        private static EzicItemKind busyKind = EzicItemKind.Card;
         private static DateTime busyUntil = DateTime.MinValue;
         private static string pendingTurnLink;
+        private static readonly Dictionary<string, Game::app.vis.PointData> ezicCounterPositions = new();
+        private static bool ezicReturnRequested;
+        private static bool ezicReturnBusy;
+        private static int ezicReturnDayId = -1;
 
-        internal static bool IsEzicId(string id)
+        internal static bool IsEzicCardId(string id)
         {
             if (string.IsNullOrWhiteSpace(id))
                 return false;
 
             return string.Equals(id, "Ezic", StringComparison.OrdinalIgnoreCase) ||
                 string.Equals(id, "EzicCard", StringComparison.OrdinalIgnoreCase) ||
-                id.StartsWith("EzicNote", StringComparison.OrdinalIgnoreCase) ||
                 id.StartsWith("EzicIntro", StringComparison.OrdinalIgnoreCase);
+        }
+
+        internal static bool IsEzicNoteId(string id)
+        {
+            return !string.IsNullOrWhiteSpace(id) &&
+                id.StartsWith("EzicNote", StringComparison.OrdinalIgnoreCase);
+        }
+
+        internal static bool IsEzicGridId(string id)
+        {
+            if (string.IsNullOrWhiteSpace(id))
+                return false;
+
+            return id.StartsWith("EzicGrid", StringComparison.OrdinalIgnoreCase) ||
+                id.StartsWith("EzicCodeGrid", StringComparison.OrdinalIgnoreCase);
+        }
+
+        internal static bool IsEzicId(string id)
+        {
+            return IsEzicCardId(id) || IsEzicNoteId(id) || IsEzicGridId(id);
         }
 
         internal static bool IsEzicPaper(Game::play.day.booth.Paper paper)
@@ -97,11 +141,66 @@ namespace PapersPleaseIntegration.Patches
                 (IsEzicId(paper.def?.id) || IsEzicId(paper.idWithIndex));
         }
 
+        internal static bool IsEzicCardPaper(Game::play.day.booth.Paper paper)
+        {
+            return paper != null &&
+                (IsEzicCardId(paper.def?.id) || IsEzicCardId(paper.idWithIndex));
+        }
+
+        internal static bool IsEzicNotePaper(Game::play.day.booth.Paper paper)
+        {
+            return paper != null &&
+                (IsEzicNoteId(paper.def?.id) || IsEzicNoteId(paper.idWithIndex));
+        }
+
+        internal static bool IsEzicGridPaper(Game::play.day.booth.Paper paper)
+        {
+            return paper != null &&
+                (IsEzicGridId(paper.def?.id) || IsEzicGridId(paper.idWithIndex));
+        }
+
+        internal static EzicItemKind GetKind(Game::play.day.booth.Paper paper)
+        {
+            if (IsEzicNotePaper(paper))
+                return EzicItemKind.Note;
+            if (IsEzicGridPaper(paper))
+                return EzicItemKind.Grid;
+            return EzicItemKind.Card;
+        }
+
+        internal static bool IsEzicNoteBackSide(Game::play.day.booth.Paper paper)
+        {
+            if (!IsEzicNotePaper(paper))
+                return false;
+
+            try
+            {
+                return IsBackSide(paper.get_pageId(), null);
+            }
+            catch (Exception)
+            {
+                return false;
+            }
+        }
+
         [HarmonyPatch(typeof(Game::play.day.booth.Booth), "update")]
         [HarmonyPostfix]
         private static void TrackEzicActions(Game::play.day.booth.Booth __instance)
         {
             Track(__instance);
+        }
+
+        [HarmonyPatch(typeof(Game::play.day.border.Border), "outerBoothButton_onClick")]
+        [HarmonyPrefix]
+        private static void ReturnEzicItemsBeforeNextTraveller(
+            Game::play.day.border.Border __instance)
+        {
+            var booth = __instance?.booth;
+            if (booth?.day == null || !GiveBackActionManager.IsAwaitingNextTraveler ||
+                ActionSuspension.IsSuspended || ezicReturnRequested || ezicReturnBusy)
+                return;
+
+            RequestEzicItemReturns(booth);
         }
 
         [HarmonyPatch(typeof(Game::play.day.booth.Paper), "followLink")]
@@ -123,6 +222,9 @@ namespace PapersPleaseIntegration.Patches
             {
                 ClearBusy();
                 UnregisterAll();
+                ezicCounterPositions.Clear();
+                ezicReturnRequested = false;
+                ezicReturnBusy = false;
                 observedDayId = -1;
                 observedTravelerPointer = IntPtr.Zero;
                 return;
@@ -130,12 +232,18 @@ namespace PapersPleaseIntegration.Patches
 
             ResetIfNeeded(booth);
             UpdateBusy(booth);
+            RememberEzicCounterPositions(booth);
 
-            if (ActionSuspension.IsSuspended || busy)
+            if (ActionSuspension.IsSuspended)
             {
                 UnregisterAll();
                 return;
             }
+
+            // Keep the registered actions stable while a native turn or
+            // give-back is running. Their Validate methods report busy state.
+            if (busy)
+                return;
 
             var papers = FindEzicPapers(booth);
             if (papers.Count == 0)
@@ -149,19 +257,32 @@ namespace PapersPleaseIntegration.Patches
 
             foreach (var paper in papers)
             {
-                if (paper.deskItem != null &&
-                    !inspectActions.Exists(action => action.PaperPointer == paper.Pointer))
-                    RegisterInspect(booth, paper);
+                EzicItemKind kind = GetKind(paper);
+                if (paper.deskItem != null)
+                {
+                    if (!inspectActions.Exists(action => action.PaperPointer == paper.Pointer))
+                        RegisterInspect(booth, paper);
 
-                if (CanTurn(booth, paper))
-                    EnsureTurnAction(booth, paper);
-                else
+                    if (kind != EzicItemKind.Grid)
+                        EnsureTurnAction(booth, paper, kind);
+                }
+
+                if (kind == EzicItemKind.Grid)
+                {
                     UnregisterPaperActions(turnActions, paper.Pointer);
-
-                if (CanGiveBack(booth, paper))
-                    EnsureGiveAction(booth, paper);
-                else
                     UnregisterPaperActions(giveActions, paper.Pointer);
+                }
+                else if (booth.travelerEnt == null ||
+                    GiveBackActionManager.IsAwaitingNextTraveler)
+                {
+                    // Give-back is traveller-scoped. Inspect and turn stay
+                    // registered while the paper remains on the counter.
+                    UnregisterPaperActions(giveActions, paper.Pointer);
+                }
+                else if (paper.deskItem != null)
+                {
+                    EnsureGiveAction(booth, paper, kind);
+                }
             }
 
             RemoveMissingPaperActions(papers);
@@ -171,13 +292,26 @@ namespace PapersPleaseIntegration.Patches
         {
             int dayId = booth.day.id;
             IntPtr travelerPointer = GetTravelerPointer(booth);
-            if (observedDayId != dayId ||
-                (travelerPointer != IntPtr.Zero && observedTravelerPointer != travelerPointer))
+            bool dayChanged = observedDayId != dayId;
+            bool travelerChanged = travelerPointer != IntPtr.Zero &&
+                observedTravelerPointer != travelerPointer;
+
+            if (dayChanged)
             {
                 observedDayId = dayId;
                 observedTravelerPointer = travelerPointer;
                 ClearBusy();
                 UnregisterAll();
+                ezicCounterPositions.Clear();
+            }
+            else if (travelerChanged)
+            {
+                observedTravelerPointer = travelerPointer;
+                ClearBusy();
+                // The card/note/grid paper can outlive a traveller. Keep
+                // inspect and turn registered; only give-back is re-created
+                // for the new traveller.
+                UnregisterGiveActions();
             }
             else if (travelerPointer != IntPtr.Zero)
             {
@@ -277,6 +411,11 @@ namespace PapersPleaseIntegration.Patches
 
         private static bool HasOtherSide(Game::play.day.booth.Paper paper)
         {
+            // EzicNote uses custom open/closed links rather than the card's
+            // front/back links.
+            if (IsEzicNotePaper(paper))
+                return true;
+
             if (paper.getNextPageIndex() >= 0 || paper.getPrevPageIndex() >= 0)
                 return true;
 
@@ -326,6 +465,11 @@ namespace PapersPleaseIntegration.Patches
             return ((Il2CppObjectBase)visuals[visuals.length - 1]).Cast<Game::app.vis.Visual>();
         }
 
+        internal static string GetFrontContext()
+        {
+            return FrontContext;
+        }
+
         internal static string GetInspectionContext(Game::play.day.booth.Paper paper)
         {
             if (paper == null)
@@ -366,9 +510,9 @@ namespace PapersPleaseIntegration.Patches
             busyFromPage = paper.get_page();
             busyFromPageId = paper.get_pageId();
             busyTurnToBack = IsTurnTowardBack(paper);
+            busyKind = GetKind(paper);
             busyUntil = DateTime.UtcNow.AddSeconds(3);
             pendingTurnLink = null;
-            UnregisterAll();
 
             try
             {
@@ -421,15 +565,23 @@ namespace PapersPleaseIntegration.Patches
                 string pageIdAfterTurn = pageId;
                 string linkAfterTurn = pendingTurnLink;
                 bool turnToBack = busyTurnToBack;
+                EzicItemKind completedKind = busyKind;
+                var completedPaper = busyPaper;
                 bool reachedBack = !string.IsNullOrEmpty(linkAfterTurn)
                     ? IsBackSide(pageIdAfterTurn, linkAfterTurn)
                     : turnToBack || IsBackSide(pageIdAfterTurn, null);
                 string context = reachedBack ? BackContext : FrontContext;
                 ClearBusy();
 
+                string itemName = completedKind == EzicItemKind.Note
+                    ? "Ezic Note"
+                    : "Ezic Card";
                 Plugin.Log.LogInfo(
-                    $"Ezic Card: {(reachedBack ? "back" : "front")} side reached; page={page}; pageId={pageIdAfterTurn}; link={linkAfterTurn}.");
-                NeuroContext.Support(context, false);
+                    $"{itemName}: {(reachedBack ? "back" : "front")} side reached; page={page}; pageId={pageIdAfterTurn}; link={linkAfterTurn}.");
+                if (completedKind == EzicItemKind.Card)
+                    NeuroContext.Support(context, false);
+                else if (completedKind == EzicItemKind.Note)
+                    NeuroContext.Document(booth, completedPaper);
             }
             catch (Exception ex)
             {
@@ -461,7 +613,9 @@ namespace PapersPleaseIntegration.Patches
         private static bool IsBackSide(string pageId, string link)
         {
             if (!string.IsNullOrEmpty(link))
-                return link.IndexOf("back", StringComparison.OrdinalIgnoreCase) >= 0;
+                return link.IndexOf("back", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                    link.IndexOf("open", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                    link.IndexOf("message", StringComparison.OrdinalIgnoreCase) >= 0;
 
             return !string.IsNullOrEmpty(pageId) &&
                 (pageId.IndexOf("back", StringComparison.OrdinalIgnoreCase) >= 0 ||
@@ -480,9 +634,9 @@ namespace PapersPleaseIntegration.Patches
             busyPaper = paper;
             busyPaperPointer = paper.Pointer;
             busyDayId = booth.day.id;
+            busyKind = GetKind(paper);
             busyUntil = DateTime.UtcNow.AddSeconds(8);
             pendingTurnLink = null;
-            UnregisterAll();
 
             try
             {
@@ -527,7 +681,12 @@ namespace PapersPleaseIntegration.Patches
                 var item = paper.deskItem;
                 bool given = item == null || item.get_wasGiven() || !IsPaperInBooth(booth, paper);
                 if (given)
-                    NeuroContext.Support("Gave Ezic Card to traveller", false);
+                {
+                    string itemName = GetKind(paper) == EzicItemKind.Note
+                        ? "Ezic Note"
+                        : "Ezic Card";
+                    NeuroContext.Support($"Gave {itemName} to traveller", false);
+                }
                 else
                     Plugin.Log.LogWarning("Ezic Card: native give-back did not confirm the return; action can be retried.");
             }
@@ -571,24 +730,36 @@ namespace PapersPleaseIntegration.Patches
         }
 
         private static void EnsureTurnAction(Game::play.day.booth.Booth booth,
-            Game::play.day.booth.Paper paper)
+            Game::play.day.booth.Paper paper, EzicItemKind kind)
         {
-            if (turnActions.Exists(action => action.PaperPointer == paper.Pointer))
-                return;
+            var existing = turnActions.Find(action => action.PaperPointer == paper.Pointer);
+            if (existing != null)
+            {
+                if (existing.ItemKind == kind)
+                    return;
+                UnregisterAction(existing);
+                turnActions.Remove(existing);
+            }
 
-            var action = new EzicAction(booth, paper, false);
+            var action = new EzicAction(booth, paper, false, kind);
             NeuroActionHandler.RegisterActions(action);
             turnActions.Add(action);
             Plugin.Log.LogInfo($"Registered player action '{action.Name}'.");
         }
 
         private static void EnsureGiveAction(Game::play.day.booth.Booth booth,
-            Game::play.day.booth.Paper paper)
+            Game::play.day.booth.Paper paper, EzicItemKind kind)
         {
-            if (giveActions.Exists(action => action.PaperPointer == paper.Pointer))
-                return;
+            var existing = giveActions.Find(action => action.PaperPointer == paper.Pointer);
+            if (existing != null)
+            {
+                if (existing.ItemKind == kind)
+                    return;
+                UnregisterAction(existing);
+                giveActions.Remove(existing);
+            }
 
-            var action = new EzicAction(booth, paper, true);
+            var action = new EzicAction(booth, paper, true, kind);
             NeuroActionHandler.RegisterActions(action);
             giveActions.Add(action);
             Plugin.Log.LogInfo($"Registered player action '{action.Name}'.");
@@ -640,6 +811,15 @@ namespace PapersPleaseIntegration.Patches
             }
         }
 
+        private static void UnregisterGiveActions()
+        {
+            for (int i = giveActions.Count - 1; i >= 0; i--)
+            {
+                UnregisterAction(giveActions[i]);
+                giveActions.RemoveAt(i);
+            }
+        }
+
         private static void UnregisterAction(NeuroAction action)
         {
             if (WebsocketConnection.Instance != null)
@@ -668,6 +848,7 @@ namespace PapersPleaseIntegration.Patches
         {
             busy = false;
             turnInProgress = false;
+            busyKind = EzicItemKind.Card;
             busyPaper = null;
             busyPaperPointer = IntPtr.Zero;
             busyDayId = -1;
@@ -676,6 +857,163 @@ namespace PapersPleaseIntegration.Patches
             busyTurnToBack = false;
             busyUntil = DateTime.MinValue;
             pendingTurnLink = null;
+        }
+
+        private static string GetCounterKey(Game::play.day.booth.Booth booth,
+            Game::play.day.booth.Paper paper)
+        {
+            return $"{booth.day.id}:{paper.Pointer}:{paper.def?.id ?? paper.idWithIndex}";
+        }
+
+        private static void RememberEzicCounterPositions(
+            Game::play.day.booth.Booth booth)
+        {
+            if (booth?.day == null || ActionSuspension.IsSuspended)
+                return;
+
+            foreach (var paper in FindEzicPapers(booth))
+            {
+                try
+                {
+                    var item = paper?.deskItem;
+                    if (item == null || !item.visible || item.dragging ||
+                        item.state != Game::data.DeskItemState.NORMAL ||
+                        DocumentActionManager.IsPaperInInspectionZone(booth, paper))
+                        continue;
+
+                    string key = GetCounterKey(booth, paper);
+                    if (ezicCounterPositions.ContainsKey(key))
+                        continue;
+
+                    var start = item.autoUnclippedCenter();
+                    if (start != null)
+                        ezicCounterPositions[key] = new Game::app.vis.PointData(start.x, start.y);
+                }
+                catch (Exception)
+                {
+                    // Geometry can be temporarily unavailable during a native
+                    // transition. The give-back target is the fallback.
+                }
+            }
+        }
+
+        private static void RequestEzicItemReturns(
+            Game::play.day.booth.Booth booth)
+        {
+            var papers = FindEzicPapers(booth).FindAll(paper =>
+            {
+                try
+                {
+                    return paper?.deskItem != null &&
+                        DocumentActionManager.IsPaperInInspectionZone(booth, paper);
+                }
+                catch (Exception)
+                {
+                    return false;
+                }
+            });
+            if (papers.Count == 0)
+                return;
+
+            ezicReturnRequested = true;
+            ezicReturnBusy = true;
+            ezicReturnDayId = booth.day.id;
+            try
+            {
+                if (MainThreadUtil.Instance == null)
+                    MainThreadUtil.Setup();
+                MainThreadUtil.Instance.StartCoroutine(ReturnEzicItemsRoutine(booth, papers));
+                Plugin.Log.LogInfo($"Ezic: requested counter return for {papers.Count} item(s) on Call next traveller.");
+            }
+            catch (Exception ex)
+            {
+                ezicReturnRequested = false;
+                ezicReturnBusy = false;
+                Plugin.Log.LogWarning($"Ezic: could not start counter return: {ex.Message}");
+            }
+        }
+
+        private static IEnumerator ReturnEzicItemsRoutine(
+            Game::play.day.booth.Booth booth,
+            List<Game::play.day.booth.Paper> papers)
+        {
+            try
+            {
+                // Let the native next-traveller callback finish this frame.
+                yield return null;
+                while (DocumentActionManager.IsDragInProgress)
+                    yield return null;
+
+                foreach (var paper in papers)
+                {
+                    if (booth?.day == null || ezicReturnDayId != booth.day.id)
+                        yield break;
+
+                    var item = paper?.deskItem;
+                    if (item == null ||
+                        !DocumentActionManager.IsPaperInInspectionZone(booth, paper))
+                        continue;
+
+                    Game::app.vis.PointData target;
+                    bool hasSavedPosition = ezicCounterPositions.TryGetValue(
+                        GetCounterKey(booth, paper), out target);
+                    if (!hasSavedPosition || target == null)
+                    {
+                        target = GiveBackActionManager.GetGiveBackTarget(booth, paper);
+                        if (target != null)
+                            target = new Game::app.vis.PointData(target.x + 50, target.y);
+                    }
+
+                    var start = item.autoUnclippedCenter();
+                    if (target == null || start == null)
+                        continue;
+                    if (System.Math.Abs(start.x - target.x) < 0.5 &&
+                        System.Math.Abs(start.y - target.y) < 0.5)
+                        continue;
+
+                    Plugin.Log.LogInfo(
+                        $"Ezic: returning {paper.idWithIndex} from {start.x},{start.y} to counter position {target.x},{target.y}.");
+                    var dragRoutine = DocumentActionManager.DragWithNativeReact(item, start, target);
+                    bool dragFailed = false;
+                    try
+                    {
+                        while (true)
+                        {
+                            object current;
+                            bool moved;
+                            try
+                            {
+                                moved = dragRoutine.MoveNext();
+                                current = moved ? dragRoutine.Current : null;
+                            }
+                            catch (Exception ex)
+                            {
+                                Plugin.Log.LogWarning($"Ezic: counter return drag failed: {ex.Message}");
+                                dragFailed = true;
+                                break;
+                            }
+                            if (!moved)
+                                break;
+                            yield return current;
+                        }
+                    }
+                    finally
+                    {
+                        (dragRoutine as IDisposable)?.Dispose();
+                    }
+
+                    if (dragFailed || !DocumentActionManager.nativeDragSucceeded)
+                        Plugin.Log.LogWarning($"Ezic: could not return {paper.idWithIndex} to the counter.");
+                    else
+                        Plugin.Log.LogInfo($"Ezic: {paper.idWithIndex} returned to the counter.");
+                }
+            }
+            finally
+            {
+                // A new Call next traveller click gets a fresh attempt.
+                ezicReturnRequested = false;
+                ezicReturnBusy = false;
+            }
         }
 
         public static void Suspend()

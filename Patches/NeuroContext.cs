@@ -116,12 +116,34 @@ namespace PapersPleaseIntegration.Patches
         public static void Document(Game::play.day.booth.Booth booth,
             Game::play.day.booth.Paper paper)
         {
-            if (EzicActionManager.IsEzicPaper(paper))
+            if (EzicActionManager.IsEzicGridPaper(paper))
+            {
+                Support("Looks like some kind of code...", false);
+                return;
+            }
+
+            if (EzicActionManager.IsEzicCardPaper(paper))
             {
                 string ezicContext = EzicActionManager.GetInspectionContext(paper);
                 if (!string.IsNullOrWhiteSpace(ezicContext))
                 {
                     Support(ezicContext, false);
+                    return;
+                }
+            }
+
+            if (EzicActionManager.IsEzicNotePaper(paper))
+            {
+                if (!EzicActionManager.IsEzicNoteBackSide(paper))
+                {
+                    Support(EzicActionManager.GetFrontContext(), false);
+                    return;
+                }
+
+                string noteMessage = GetEzicNoteMessage(booth, paper);
+                if (!string.IsNullOrWhiteSpace(noteMessage))
+                {
+                    Support(noteMessage, false);
                     return;
                 }
             }
@@ -241,6 +263,31 @@ namespace PapersPleaseIntegration.Patches
             {
                 string category = isBrothelHelp ? "note" : paper.def.id;
                 Send(category, string.Join("\n", parts));
+            }
+        }
+
+        private static string GetEzicNoteMessage(Game::play.day.booth.Booth booth,
+            Game::play.day.booth.Paper paper)
+        {
+            try
+            {
+                var env = paper.boothEnv ?? booth.engine?.env;
+                if (env?.facts == null)
+                    return null;
+
+                const string path = "EzicNote/Message";
+                var value = env.facts.getValue(path);
+                string text = env.facts.getValueLocalizedText(path, value?.text);
+                if (string.IsNullOrWhiteSpace(text))
+                    text = value?.localizedText;
+                if (string.IsNullOrWhiteSpace(text))
+                    text = value?.text;
+                return text;
+            }
+            catch (Exception ex)
+            {
+                Plugin.Log.LogWarning($"Could not read Ezic Note contents: {ex.Message}");
+                return null;
             }
         }
 
