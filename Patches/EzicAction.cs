@@ -322,6 +322,15 @@ namespace PapersPleaseIntegration.Patches
                     }
                 }
 
+                if (IsEzicGridPaper(paper) &&
+                    EzicAgentActionManager.ShouldSuppressGridActions(booth, paper))
+                {
+                    UnregisterInspectPaper(paper.Pointer);
+                    UnregisterPaperActions(turnActions, paper.Pointer);
+                    UnregisterPaperActions(giveActions, paper.Pointer);
+                    continue;
+                }
+
                 if (paper.deskItem != null && !giveOnly)
                 {
                     if (!inspectActions.Exists(action => action.PaperPointer == paper.Pointer))
@@ -427,7 +436,9 @@ namespace PapersPleaseIntegration.Patches
             Game::play.day.booth.Paper paper)
         {
             if (booth?.day == null || paper == null || busy ||
-                ActionSuspension.IsSuspended || !IsCounterReady(paper))
+                ActionSuspension.IsSuspended || !IsCounterReady(paper) ||
+                (IsEzicGridPaper(paper) &&
+                 EzicAgentActionManager.ShouldSuppressGridActions(booth, paper)))
                 return false;
 
             try
@@ -453,7 +464,9 @@ namespace PapersPleaseIntegration.Patches
         {
             if (booth?.day == null || paper == null || busy ||
                 ActionSuspension.IsSuspended || GiveBackActionManager.IsAwaitingNextTraveler ||
-                booth.travelerEnt == null || !IsCounterReady(paper))
+                booth.travelerEnt == null || !IsCounterReady(paper) ||
+                (IsEzicGridPaper(paper) &&
+                 EzicAgentActionManager.ShouldSuppressGridActions(booth, paper)))
                 return false;
 
             try
@@ -862,6 +875,17 @@ namespace PapersPleaseIntegration.Patches
                     UnregisterAction(actions[i]);
                     actions.RemoveAt(i);
                 }
+            }
+        }
+
+        private static void UnregisterInspectPaper(IntPtr paperPointer)
+        {
+            for (int i = inspectActions.Count - 1; i >= 0; i--)
+            {
+                if (inspectActions[i].PaperPointer != paperPointer)
+                    continue;
+                UnregisterAction(inspectActions[i]);
+                inspectActions.RemoveAt(i);
             }
         }
 

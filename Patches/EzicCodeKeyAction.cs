@@ -138,6 +138,12 @@ namespace PapersPleaseIntegration.Patches
             var key = papers.Find(IsEzicCodeKeyPaper);
             var grid = papers.Find(paper => EzicActionManager.IsEzicGridPaper(paper));
 
+            if (EzicAgentActionManager.ShouldSuppressAlignment(booth))
+            {
+                Unregister();
+                return;
+            }
+
             if (key == null)
             {
                 if (!busy)
@@ -270,7 +276,7 @@ namespace PapersPleaseIntegration.Patches
         internal static bool CanAlign(Game::play.day.booth.Booth booth)
         {
             if (booth?.day == null || ActionSuspension.IsSuspended || busy ||
-                returnBusy || returnRequested ||
+                returnBusy || returnRequested || EzicAgentActionManager.ShouldSuppressAlignment(booth) ||
                 DocumentActionManager.IsDragInProgress || GiveBackActionManager.IsBusy ||
                 EzicActionManager.IsBusy)
                 return false;

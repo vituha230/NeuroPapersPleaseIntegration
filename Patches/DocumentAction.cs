@@ -201,7 +201,8 @@ namespace PapersPleaseIntegration.Patches
             {
                 // Business cards share one dedicated give action rather than
                 // creating an inspection action for every card.
-                if (BusinessCardActionManager.IsBusinessCardPaper(paper) ||
+                if (TimeBombActionManager.IsBombPaper(paper) ||
+                    BusinessCardActionManager.IsBusinessCardPaper(paper) ||
                     PlaqueActionManager.IsArskickersPaper(paper) ||
                     handledPapers.Contains(paper.Pointer) || busyPapers.Contains(paper.Pointer) ||
                     registeredActions.Exists(action => action.PaperPointer == paper.Pointer))
@@ -1017,16 +1018,44 @@ namespace PapersPleaseIntegration.Patches
         private static void SendArrivalContext(Game::play.day.booth.Booth booth,
             List<Game::play.day.booth.Paper> papers)
         {
+            string wantedHint = GetWantedCriminalHint(booth);
             var otherPapers = papers.FindAll(paper => !IsVisaSlip(paper));
             if (otherPapers.Count > 0)
             {
                 string list = string.Join(", ", otherPapers.ConvertAll(ArrivalDocumentName));
                 string speaker = SpeechContextPatch.GetArrivalSpeakerName(booth);
-                NeuroContext.Support($"{speaker} put {list} on the counter", false);
+                string message = $"{speaker} put {list} on the counter";
+                if (!string.IsNullOrEmpty(wantedHint))
+                    message += ". " + wantedHint;
+                NeuroContext.Support(message, false);
             }
 
             if (papers.Exists(IsVisaSlip))
-                NeuroContext.Support("You take out a Visa Slip", false);
+            {
+                string message = "You take out a Visa Slip";
+                if (!string.IsNullOrEmpty(wantedHint))
+                    message += ". " + wantedHint;
+                NeuroContext.Support(message, false);
+            }
+        }
+
+        private static string GetWantedCriminalHint(Game::play.day.booth.Booth booth)
+        {
+            if (booth?.day == null || booth.day.id < 14)
+                return null;
+
+            var traveler = booth.engine?.env?.traveler ?? booth.travelerEnt?.traveler;
+            if (traveler == null)
+                return null;
+
+            int criminalIndex = traveler.criminalIndex;
+            Plugin.Log.LogInfo(
+                $"Wanted criminal check: day={booth.day.id}; criminalIndex={criminalIndex}; " +
+                $"traveler={traveler.specId}; criminals={booth.day.criminals?.length ?? 0}.");
+            if (criminalIndex < 0)
+                return null;
+
+            return $"This traveller looks similar to Criminal{criminalIndex} from the wanted list...";
         }
 
         private static string ArrivalDocumentName(Game::play.day.booth.Paper paper)
@@ -1084,7 +1113,10 @@ namespace PapersPleaseIntegration.Patches
         {
             // Business cards, spy documents, and plaques have dedicated
             // actions; never fall back to the generic inspection action.
-            if (BusinessCardActionManager.IsBusinessCardPaper(paper) ||
+            if ((EzicActionManager.IsEzicGridPaper(paper) &&
+                 EzicAgentActionManager.ShouldSuppressGridActions(booth, paper)) ||
+                TimeBombActionManager.IsBombPaper(paper) ||
+                BusinessCardActionManager.IsBusinessCardPaper(paper) ||
                 EzicCodeKeyActionManager.IsEzicCodeKeyPaper(paper) ||
                 EzicActionManager.IsSpyDocsPaper(paper) || PlaqueActionManager.IsWallPaper(paper))
                 return;

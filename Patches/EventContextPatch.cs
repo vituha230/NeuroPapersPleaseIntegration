@@ -279,25 +279,36 @@ namespace PapersPleaseIntegration.Patches
         [HarmonyPatch(typeof(Game::play.day.BoothEngine), "handleTimeBombUnscrew")]
         [HarmonyPostfix]
         private static void TrackTimeBombUnscrew(Game::play.day.BoothEngine __instance,
-            bool __result)
+            int __0, bool __result)
         {
-            Plugin.Log.LogInfo($"Native time-bomb unscrew result: {__result}; day={__instance?.day?.id}.");
-            ReportEvent(__instance?.day?.id ?? -1, "time-bomb-unscrew-" + __result,
-                __result ? "The time bomb cover was unscrewed." :
-                    "The time bomb cover could not be unscrewed.");
+            int dayId = __instance?.day?.id ?? -1;
+            Plugin.Log.LogInfo($"Native time-bomb unscrew result: index={__0}; result={__result}; day={dayId}.");
+            if (__result)
+            {
+                ReportEvent(dayId, "time-bomb-opened",
+                    "You open the front lid on the bomb and reveal several wires...");
+            }
+            else
+            {
+                ReportEvent(dayId, "time-bomb-screw-" + __0,
+                    "Unscrew " + TimeBombActionManager.Ordinal(__0) + " screw");
+            }
         }
 
         [HarmonyPatch(typeof(Game::play.day.BoothEngine), "handleTimeBombCutWire")]
         [HarmonyPostfix]
         private static void TrackTimeBombCutWire(Game::play.day.BoothEngine __instance,
-            Game::play.day.TimeBombWireResult __result)
+            int __0, Game::play.day.TimeBombWireResult __result)
         {
-            Plugin.Log.LogInfo($"Native time-bomb wire result: {__result}; day={__instance?.day?.id}.");
+            int dayId = __instance?.day?.id ?? -1;
+            Plugin.Log.LogInfo($"Native time-bomb wire result: index={__0}; result={__result}; day={dayId}.");
+            ReportEvent(dayId, "time-bomb-wire-" + __0,
+                "Cut " + TimeBombActionManager.Ordinal(__0) + " wire");
             if (IsWireResult(__result, Game::play.day.TimeBombWireResult.DISARM))
-                ReportEvent(__instance?.day?.id ?? -1, "time-bomb-disarmed",
+                ReportEvent(dayId, "time-bomb-disarmed",
                     "The time bomb wire was cut and the bomb was disarmed.");
             else if (IsWireResult(__result, Game::play.day.TimeBombWireResult.EXPLODE))
-                ReportEvent(__instance?.day?.id ?? -1, "time-bomb-wire-explode",
+                ReportEvent(dayId, "time-bomb-wire-explode",
                     "Cutting the time bomb wire causes an explosion.");
         }
 

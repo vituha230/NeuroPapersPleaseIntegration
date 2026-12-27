@@ -34,6 +34,8 @@ namespace PapersPleaseIntegration.Patches
         private static bool guardDialogueActive;
         private static int officerDialogueDayId = -1;
         private static bool officerDialogueActive;
+        private static int bombActionDayId = -1;
+        private static bool bombActionAvailable;
         private static bool gamePaused;
         private static double gamePauseStarted;
 
@@ -53,6 +55,11 @@ namespace PapersPleaseIntegration.Patches
                 {
                     officerDialogueActive = false;
                     officerDialogueDayId = -1;
+                }
+                if (bombActionDayId >= 0 && bombActionDayId != dayId)
+                {
+                    bombActionAvailable = false;
+                    bombActionDayId = -1;
                 }
                 trackedDayId = dayId;
                 ResetTimeout();
@@ -149,7 +156,15 @@ namespace PapersPleaseIntegration.Patches
 
         private static bool IsDialogueActive(int dayId)
         {
-            return IsGuardDialogueActive(dayId) || IsOfficerDialogueActive(dayId);
+            // Once the bomb's Inspect action is available, Calensk's dialogue
+            // must not keep the poke loop suspended for the rest of the bomb.
+            return !IsBombActionAvailable(dayId) &&
+                (IsGuardDialogueActive(dayId) || IsOfficerDialogueActive(dayId));
+        }
+
+        private static bool IsBombActionAvailable(int dayId)
+        {
+            return bombActionAvailable && bombActionDayId == dayId;
         }
 
         private static bool IsGuardDialogueActive(int dayId)
@@ -186,7 +201,7 @@ namespace PapersPleaseIntegration.Patches
 
             Plugin.Log.LogInfo($"Guard dialogue poke state: day={dayId}; active={active}.");
             if (active || wasActive)
-                Sync(false, dayId);
+                SyncAfterDialogueChange(dayId);
         }
 
         internal static void SetOfficerDialogueActive(int dayId, bool active)
@@ -213,6 +228,48 @@ namespace PapersPleaseIntegration.Patches
 
             Plugin.Log.LogInfo($"Officer dialogue poke state: day={dayId}; active={active}.");
             if (active || wasActive)
+                SyncAfterDialogueChange(dayId);
+        }
+
+        internal static void SetBombActionAvailable(int dayId, bool active)
+        {
+            if (dayId < 0)
+                active = false;
+
+            bool wasActive = bombActionAvailable;
+            int previousDayId = bombActionDayId;
+            bool changed = active ? (!wasActive || previousDayId != dayId) : wasActive;
+            if (active)
+            {
+                bombActionDayId = dayId;
+                bombActionAvailable = true;
+            }
+            else
+            {
+                bombActionAvailable = false;
+                bombActionDayId = -1;
+            }
+
+            if (!changed)
+                return;
+
+            ResetTimeout();
+            Plugin.Log.LogInfo($"Bomb action poke state: day={dayId}; available={active}.");
+            if (active)
+            {
+                Sync(IsDayActive(dayId) && ShouldPoke(dayId), dayId);
+            }
+            else if (wasActive)
+            {
+                Sync(false, previousDayId);
+            }
+        }
+
+        private static void SyncAfterDialogueChange(int dayId)
+        {
+            if (IsBombActionAvailable(dayId))
+                Sync(IsDayActive(dayId) && ShouldPoke(dayId), dayId);
+            else
                 Sync(false, dayId);
         }
 
@@ -321,6 +378,11 @@ namespace PapersPleaseIntegration.Patches
         {
             if (dayId < 0 || IsDialogueActive(dayId))
                 return false;
+
+            // Bomb interaction is a player-action window even when the
+            // ordinary traveller/next-traveller marker is not natural.
+            if (IsBombActionAvailable(dayId))
+                return true;
 
             if (StartDayActionManager.IsInitialStartDayActionAvailable(dayId))
                 return true;

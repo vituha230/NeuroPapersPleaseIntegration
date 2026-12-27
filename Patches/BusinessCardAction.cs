@@ -70,13 +70,9 @@ namespace PapersPleaseIntegration.Patches
             if (booth?.day == null)
                 return;
 
-            // The initial Start day action invokes this same native callback.
-            // Only return cards for a next-traveller click, never the initial
-            // day-start click while the cards are still on the desk.
-            if (!GiveBackActionManager.IsTravellerFullyProcessed(booth.day.id) &&
-                !StartDayActionManager.IsDayStarted(booth.day.id))
-                return;
-
+            // Both the initial Start day action and Call next traveller
+            // invoke this native callback. Return cards on either click so
+            // cards left in the inspection zone do not carry into the next step.
             RequestCounterReturn(booth);
         }
 
@@ -325,7 +321,7 @@ namespace PapersPleaseIntegration.Patches
                 MainThreadUtil.Instance.StartCoroutine(
                     ReturnCounterRoutine(booth, paperPointers, currentSequence));
                 Plugin.Log.LogInfo(
-                    $"Business card counter return requested for next traveller; " +
+                    $"Business card counter return requested from megaphone; " +
                     $"cards={paperPointers.Count}; day={returnDayId}.");
             }
             catch (Exception ex)

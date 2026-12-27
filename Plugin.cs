@@ -41,12 +41,14 @@ public class Plugin : BasePlugin
         Harmony.CreateAndPatchAll(typeof(Patches.StartDayActionManager));
         Harmony.CreateAndPatchAll(typeof(Patches.PokeManager));
         Harmony.CreateAndPatchAll(typeof(Patches.GameplayTracePatch));
+        Harmony.CreateAndPatchAll(typeof(Patches.RifleTracePatch));
         Harmony.CreateAndPatchAll(typeof(Patches.DocumentActionManager));
         Harmony.CreateAndPatchAll(typeof(Patches.ClockActionManager));
         Harmony.CreateAndPatchAll(typeof(Patches.SpeechContextPatch));
         Harmony.CreateAndPatchAll(typeof(Patches.SpeechLogActionManager));
         Harmony.CreateAndPatchAll(typeof(Patches.CitationContextPatch));
         Harmony.CreateAndPatchAll(typeof(Patches.EventContextPatch));
+        Harmony.CreateAndPatchAll(typeof(Patches.TerroristAttackActionManager));
         Harmony.CreateAndPatchAll(typeof(Patches.DayEndMenuManager));
         Harmony.CreateAndPatchAll(typeof(Patches.InspectionModeManager));
         Harmony.CreateAndPatchAll(typeof(Patches.RulebookActionManager));
@@ -56,11 +58,13 @@ public class Plugin : BasePlugin
         Harmony.CreateAndPatchAll(typeof(Patches.FingerprintActionManager));
         Harmony.CreateAndPatchAll(typeof(Patches.SearchActionManager));
         Harmony.CreateAndPatchAll(typeof(Patches.PhotoActionManager));
+        Harmony.CreateAndPatchAll(typeof(Patches.EzicAgentActionManager));
         Harmony.CreateAndPatchAll(typeof(Patches.EzicActionManager));
         Harmony.CreateAndPatchAll(typeof(Patches.EzicCodeKeyActionManager));
         Harmony.CreateAndPatchAll(typeof(Patches.InvestigatorActionManager));
         Harmony.CreateAndPatchAll(typeof(Patches.BusinessCardActionManager));
         Harmony.CreateAndPatchAll(typeof(Patches.PlaqueActionManager));
+        Harmony.CreateAndPatchAll(typeof(Patches.TimeBombActionManager));
         Harmony.CreateAndPatchAll(typeof(Patches.GiveBackActionManager));
 
     }

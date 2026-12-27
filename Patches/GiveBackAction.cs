@@ -751,13 +751,15 @@ namespace PapersPleaseIntegration.Patches
                         string.Equals(paperId, "IdentityRecord", StringComparison.OrdinalIgnoreCase);
                     bool plaquePaper = PlaqueActionManager.IsWallPaper(paper);
                     bool codeKeyPaper = EzicCodeKeyActionManager.IsEzicCodeKeyPaper(paper);
+                    bool ezicGridPaper = EzicActionManager.IsEzicGridPaper(paper);
                     bool investigatorPaper = InvestigatorActionManager.IsPoliceItem(paper);
                     bool businessCardPaper = BusinessCardActionManager.IsBusinessCardPaper(paper);
                     // Investigator papers and business cards have dedicated
                     // individual give-back actions; do not also include them
                     // in generic completion.
-                    if (!fingerprintPaper && !plaquePaper && !codeKeyPaper && !investigatorPaper &&
-                        !businessCardPaper &&
+                    if (!fingerprintPaper && !plaquePaper && !codeKeyPaper && !ezicGridPaper &&
+                        !investigatorPaper &&
+                        !businessCardPaper && !TimeBombActionManager.IsBombPaper(paper) &&
                         (paper.def?.fromTraveler == true || StampActionManager.IsVisaDocument(paper)))
                         documents.Add(paper);
                 }

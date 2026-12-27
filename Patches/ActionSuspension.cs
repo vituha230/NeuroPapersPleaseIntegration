@@ -9,8 +9,22 @@ namespace PapersPleaseIntegration.Patches
         private static bool forcedSessionSuspended;
         private static bool eventSuspended;
         private static bool dayEndSuspended;
+        private static bool bombSuspended;
 
-        internal static bool IsSuspended => forcedSessionSuspended || eventSuspended || dayEndSuspended;
+        internal static bool IsSuspended =>
+            forcedSessionSuspended || eventSuspended || dayEndSuspended || bombSuspended;
+
+        // Bomb forces may execute their own choices while this flag is set,
+        // but another kind of suspension always wins.
+        internal static bool IsBombSuspended => bombSuspended;
+        internal static bool HasNonBombSuspension =>
+            forcedSessionSuspended || eventSuspended || dayEndSuspended;
+
+        // The border event suspends ordinary booth actions, but its dedicated
+        // three-action attack window remains available. Other forced screens
+        // still take priority over that window.
+        internal static bool AllowsTerroristAttackActions =>
+            !forcedSessionSuspended && !dayEndSuspended && !bombSuspended;
 
         internal static void Suspend()
         {
@@ -18,6 +32,7 @@ namespace PapersPleaseIntegration.Patches
                 return;
 
             forcedSessionSuspended = true;
+            TerroristAttackActionManager.Cancel();
             SuspendAll();
         }
 
@@ -49,6 +64,21 @@ namespace PapersPleaseIntegration.Patches
 
             dayEndSuspended = suspended;
             if (suspended)
+            {
+                TerroristAttackActionManager.Cancel();
+                SuspendAll();
+            }
+            else
+                RestoreIfNeeded();
+        }
+
+        internal static void SetBombSuspended(bool suspended)
+        {
+            if (bombSuspended == suspended)
+                return;
+
+            bombSuspended = suspended;
+            if (suspended)
                 SuspendAll();
             else
                 RestoreIfNeeded();
@@ -70,12 +100,14 @@ namespace PapersPleaseIntegration.Patches
             FingerprintActionManager.Suspend();
             SearchActionManager.Suspend();
             PhotoActionManager.Suspend();
+            EzicAgentActionManager.Suspend();
             EzicActionManager.Suspend();
             EzicCodeKeyActionManager.Suspend();
             InvestigatorActionManager.Suspend();
             BusinessCardActionManager.Suspend();
             PlaqueActionManager.Suspend();
             GiveBackActionManager.Suspend();
+            TimeBombActionManager.Suspend();
             StartDayActionManager.Suspend();
             ClockActionManager.Suspend();
             SpeechLogActionManager.Suspend();
@@ -87,11 +119,20 @@ namespace PapersPleaseIntegration.Patches
         private static void RestoreIfNeeded()
         {
             if (IsSuspended)
+            {
+                // A bomb force remains paused while another suspension is
+                // active. Once that other suspension clears, let its tracker
+                // rebuild the appropriate force without releasing the bomb
+                // suspension itself.
+                if (bombSuspended && !HasNonBombSuspension)
+                    TimeBombActionManager.Resume();
                 return;
+            }
 
             // Start day has no general Booth.update registration pass, so give
             // it an explicit opportunity to restore its appropriate action.
             StartDayActionManager.Resume();
+            TimeBombActionManager.Resume();
             ClockActionManager.Resume();
             Plugin.Log.LogInfo("Restored normal player actions after the forced session, border event, or day-end screen ended.");
         }

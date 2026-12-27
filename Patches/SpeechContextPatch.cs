@@ -64,7 +64,8 @@ namespace PapersPleaseIntegration.Patches
                 !speakerIsInvestigator && dayId >= 0 && IsEzicAgent(__instance.day, traveler);
             prisonGuardName = null;
             // Day 13's military person is already known to the player.
-            if (dayId == 13 && speakerIsPrisonGuard)
+            if (speakerIsPrisonGuard &&
+                (dayId == 13 || IsCalensk(__instance.day, traveler)))
                 prisonGuardName = "Calensk";
             PokeManager.SetGuardDialogueActive(dayId, speakerIsPrisonGuard);
             PokeManager.SetOfficerDialogueActive(dayId, speakerIsOfficer || speakerIsInvestigator);
@@ -90,7 +91,8 @@ namespace PapersPleaseIntegration.Patches
                 return "Officer";
             if (speakerDayId == booth.day.id && speakerIsPrisonGuard)
             {
-                if (booth.day.id == 13 && string.IsNullOrWhiteSpace(prisonGuardName))
+                if ((booth.day.id == 13 || IsCalensk(booth.day, traveler)) &&
+                    string.IsNullOrWhiteSpace(prisonGuardName))
                     return "Calensk";
                 return string.IsNullOrWhiteSpace(prisonGuardName)
                     ? "Military Person"
@@ -140,6 +142,8 @@ namespace PapersPleaseIntegration.Patches
                 return "Traveller";
 
             var traveler = booth.engine?.env?.traveler ?? booth.travelerEnt?.traveler;
+            if (IsCalensk(booth.day, traveler))
+                return string.IsNullOrWhiteSpace(prisonGuardName) ? "Calensk" : prisonGuardName;
             if ((speakerDayId == booth.day.id && speakerIsInvestigator) ||
                 (traveler != null && IsInvestigator(booth.day, traveler)))
                 return "Investigator";
@@ -252,7 +256,8 @@ namespace PapersPleaseIntegration.Patches
                         $"Prison guard speech detected: day={dayId}; specId={traveler?.specId}.");
                 }
                 speakerIsPrisonGuard = true;
-                if (dayId == 13 && string.IsNullOrWhiteSpace(prisonGuardName))
+                if ((dayId == 13 || IsCalensk(day, traveler)) &&
+                    string.IsNullOrWhiteSpace(prisonGuardName))
                     prisonGuardName = "Calensk";
                 PokeManager.SetGuardDialogueActive(dayId, true);
             }
@@ -293,7 +298,8 @@ namespace PapersPleaseIntegration.Patches
             if (!speakerIsPrisonGuard)
                 return "Traveller";
 
-            if (TryGetIntroducedGuardName(text, out string introducedName))
+            if (!IsCalensk(day, traveler) &&
+                TryGetIntroducedGuardName(text, out string introducedName))
             {
                 if (!string.Equals(prisonGuardName, introducedName, StringComparison.Ordinal))
                 {
@@ -306,6 +312,27 @@ namespace PapersPleaseIntegration.Patches
             return string.IsNullOrWhiteSpace(prisonGuardName)
                 ? "Military Person"
                 : prisonGuardName + " (guard)";
+        }
+
+        private static bool IsCalensk(Game::play.day.Day day,
+            Game::play.day.Traveler traveler)
+        {
+            if (day?.id != 15)
+                return false;
+
+            string specId = traveler?.specId;
+            if (string.IsNullOrWhiteSpace(specId))
+            {
+                try
+                {
+                    specId = day.getNextTravelerId();
+                }
+                catch (Exception)
+                {
+                }
+            }
+            return string.Equals(specId, "PRISON_GUARD_BOMB",
+                StringComparison.OrdinalIgnoreCase);
         }
 
         private static bool IsPrisonGuard(Game::play.day.Day day,
@@ -335,10 +362,10 @@ namespace PapersPleaseIntegration.Patches
         {
             return !string.IsNullOrWhiteSpace(id) &&
                 (id.StartsWith("EZIC_AGENT", StringComparison.OrdinalIgnoreCase) ||
-                 id.StartsWith("EZIC_HANDLER_PRE", StringComparison.OrdinalIgnoreCase));
+                 id.StartsWith("EZIC_HANDLER", StringComparison.OrdinalIgnoreCase));
         }
 
-        private static bool IsEzicAgent(Game::play.day.Day day,
+        internal static bool IsEzicAgent(Game::play.day.Day day,
             Game::play.day.Traveler traveler)
         {
             if (IsEzicAgentId(traveler?.specId) || IsEzicAgentId(traveler?.special))
