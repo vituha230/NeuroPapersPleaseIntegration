@@ -38,11 +38,14 @@ namespace PapersPleaseIntegration.Patches
         private static bool bombActionAvailable;
         private static bool gamePaused;
         private static double gamePauseStarted;
+        private static Game::play.day.border.Border activeBorder;
+        private static bool pokeAttackMode;
 
         [HarmonyPatch(typeof(Game::play.day.border.Border), "update")]
         [HarmonyPostfix]
         private static void TrackBorder(Game::play.day.border.Border __instance)
         {
+            activeBorder = __instance;
             int dayId = __instance?.booth?.day?.id ?? -1;
             if (trackedDayId != dayId)
             {
@@ -65,6 +68,13 @@ namespace PapersPleaseIntegration.Patches
                 ResetTimeout();
             }
 
+            // Day cutoff: pokes are disabled before the gun-event era.
+            if (dayId < 16)
+            {
+                Sync(false, dayId);
+                return;
+            }
+
             if (gamePaused)
             {
                 if (running || activeDayId >= 0)
@@ -72,12 +82,15 @@ namespace PapersPleaseIntegration.Patches
                 return;
             }
 
-            bool suspended = ActionSuspension.IsSuspended;
+            bool attackActive = IsTerroristAttackActive(dayId);
+            // The dedicated attack window keeps pokes enabled even though the
+            // ordinary border-event actions and dialogue are suspended.
+            bool suspended = !attackActive && ActionSuspension.IsSuspended;
             bool dayActive = IsDayActive(dayId);
-            bool dialogueSuspended = IsDialogueActive(dayId);
+            bool dialogueSuspended = !attackActive && IsDialogueActive(dayId);
             bool nextCalled = dayId >= 0 && StartDayActionManager.IsNextTravellerCalled(dayId);
-            bool naturalAvailable = dayId >= 0 && !suspended && !dialogueSuspended &&
-                ShouldPokeNatural(dayId);
+            bool naturalAvailable = dayActive && !suspended && !dialogueSuspended &&
+                (attackActive || ShouldPokeNatural(dayId));
 
             if (suspended || !dayActive || naturalAvailable || dialogueSuspended)
             {
@@ -286,6 +299,21 @@ namespace PapersPleaseIntegration.Patches
             return dayId >= 0 && StartDayActionManager.IsDayStarted(dayId);
         }
 
+        private static bool IsTerroristAttackActive(int dayId)
+        {
+            if (dayId < 16 || activeBorder?.day == null || activeBorder.day.id != dayId)
+                return false;
+            try
+            {
+                return activeBorder.autoIsAttackUnderway() || activeBorder.waitingForAttack;
+            }
+            catch (Exception ex)
+            {
+                Plugin.Log.LogWarning($"Could not read attack poke state: {ex.Message}");
+                return false;
+            }
+        }
+
         private static void Sync(bool available, int dayId)
         {
             if (!available)
@@ -293,14 +321,17 @@ namespace PapersPleaseIntegration.Patches
                 activeDayId = -1;
                 generation++;
                 running = false;
+                pokeAttackMode = false;
                 return;
             }
 
-            if (running && activeDayId == dayId)
+            bool attackMode = IsTerroristAttackActive(dayId);
+            if (running && activeDayId == dayId && pokeAttackMode == attackMode)
                 return;
 
             activeDayId = dayId;
             running = true;
+            pokeAttackMode = attackMode;
             int currentGeneration = ++generation;
             EnsureCoroutineHost();
             MainThreadUtil.Instance.StartCoroutine(
@@ -329,9 +360,13 @@ namespace PapersPleaseIntegration.Patches
                 while (running && currentGeneration == generation &&
                     ShouldPoke(dayId))
                 {
-                    // Draw a fresh interval for every poke, including the
-                    // first one after Start day becomes available.
-                    float delay = 4f + (float)Random.NextDouble() * 2f;
+                    // Day 16+ uses the requested fast-poke window. The day
+                    // cutoff above prevents this loop before day 16.
+                    bool attackActive = IsTerroristAttackActive(dayId);
+                    bool fastPoke = dayId >= 16;
+                    float delay = fastPoke
+                        ? 2f + (float)Random.NextDouble()
+                        : 4f + (float)Random.NextDouble() * 2f;
                     yield return new WaitForSecondsRealtime(delay);
 
                     if (!running || currentGeneration != generation ||
@@ -342,7 +377,9 @@ namespace PapersPleaseIntegration.Patches
                     // Pokes are deliberately non-silent, unlike ordinary
                     // context messages.
                     NeuroContext.Support(phrase, false);
-                    Plugin.Log.LogInfo($"Poke sent on day {dayId}: {phrase}; previous delay={delay:0.00}s.");
+                    Plugin.Log.LogInfo(
+                        $"Poke sent on day {dayId}: {phrase}; previous delay={delay:0.00}s; " +
+                        $"fastPoke={fastPoke}; attack={attackActive}.");
                 }
             }
             finally
@@ -354,8 +391,13 @@ namespace PapersPleaseIntegration.Patches
 
         private static bool ShouldPoke(int dayId)
         {
+            if (dayId < 16)
+                return false;
             if (gamePaused)
                 return false;
+
+            if (IsTerroristAttackActive(dayId))
+                return IsDayActive(dayId);
 
             if (IsDialogueActive(dayId))
                 return false;

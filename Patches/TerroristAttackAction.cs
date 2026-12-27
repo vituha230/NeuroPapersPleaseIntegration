@@ -82,6 +82,10 @@ namespace PapersPleaseIntegration.Patches
         private static TerroristAttackActionKind busyKind;
         private static int busyDayId = -1;
         private static IntPtr busyBorderPointer = IntPtr.Zero;
+        private static readonly System.Random Random = new System.Random();
+        private static Game::app.vis.PointData lastRunnerCenter;
+        private static IntPtr lastRunnerCenterBorder = IntPtr.Zero;
+        private static int lastRunnerCenterDayId = -1;
 
         [HarmonyPatch(typeof(Game::play.day.border.Border), "update")]
         [HarmonyPostfix]
@@ -99,6 +103,12 @@ namespace PapersPleaseIntegration.Patches
             if (trackedDayId != dayId)
                 Reset(dayId);
 
+            if (trackedBorderPointer != border.Pointer)
+            {
+                lastRunnerCenter = null;
+                lastRunnerCenterBorder = IntPtr.Zero;
+                lastRunnerCenterDayId = -1;
+            }
             trackedBorderPointer = border.Pointer;
             if (!IsAttackActive(border) || !ActionSuspension.AllowsTerroristAttackActions)
             {
@@ -138,10 +148,9 @@ namespace PapersPleaseIntegration.Patches
             switch (kind)
             {
                 case TerroristAttackActionKind.OpenLocker:
-                    // The day-16 attack can expose KeyTranq through Booth.papers
-                    // while Booth.keyDesk/carousel is temporarily unavailable.
-                    // Do not reject the action merely because the locker object
-                    // is not exposed; the execution path drags the native key.
+                    // Opening and grabbing are separate player actions. The
+                    // locker routine performs only the native key/unlock step;
+                    // it never invokes the gun-grab routine as a fallback.
                     if (rifle == null)
                     {
                         reason = "The tranquilizer rifle is unavailable.";
@@ -152,6 +161,11 @@ namespace PapersPleaseIntegration.Patches
                     if (rifle == null)
                     {
                         reason = "The tranquilizer rifle is unavailable.";
+                        return false;
+                    }
+                    if (!IsUnlocked(rifle))
+                    {
+                        reason = "Unlock the tranquilizer locker first.";
                         return false;
                     }
                     if (IsRifleSelected(border, rifle))
@@ -176,11 +190,8 @@ namespace PapersPleaseIntegration.Patches
                         reason = "The tranquilizer rifle has no bullets left.";
                         return false;
                     }
-                    if (border.runningPerson == null || border.runningPerson.isDead)
-                    {
-                        reason = "There is no running terrorist to shoot.";
-                        return false;
-                    }
+                    // Shooting remains available while ammo remains, including
+                    // after the native terrorist is down.
                     return true;
                 default:
                     reason = "Unknown attack action.";
@@ -218,12 +229,9 @@ namespace PapersPleaseIntegration.Patches
                 switch (kind)
                 {
                     case TerroristAttackActionKind.OpenLocker:
-                        // If the native locker object is not exposed during the
-                        // attack, perform the same required key drag instead of
-                        // failing with a misleading unavailable-locker message.
-                        routine = GetKeyDesk(border?.booth) == null
-                            ? GrabGunRoutine(border)
-                            : OpenLockerRoutine(border);
+                        // Opening the locker must not invoke GrabGunRoutine.
+                        // The player gets a separate action for grabbing the gun.
+                        routine = OpenLockerRoutine(border);
                         break;
                     case TerroristAttackActionKind.GrabGun:
                         routine = GrabGunRoutine(border);
@@ -271,43 +279,102 @@ namespace PapersPleaseIntegration.Patches
 
         private static IEnumerator OpenLockerRoutine(Game::play.day.border.Border border)
         {
-            var desk = GetKeyDesk(border?.booth);
-            if (desk == null)
-                yield break;
-
-            // prepareForOpen expects the native DeskItem array and creates the
-            // KeyDragger objects used by the locker. Reuse existing draggers if
-            // the player already opened the locker manually.
-            if (desk.keyDraggers == null || desk.keyDraggers.length == 0)
+            var rifle = border?.tranqRifleButton;
+            if (rifle == null)
             {
-                var items = CollectKeyDeskItems(border.booth);
-                if (items.Count == 0)
-                {
-                    Plugin.Log.LogWarning("Open tranquilizer gun locker: no native key items were found.");
-                    yield break;
-                }
-
-                var nativeItems = new Game::Array();
-                foreach (var item in items)
-                    nativeItems.push(new Il2CppSystem.Object(item.Pointer));
-                desk.prepareForOpen(nativeItems);
-                Plugin.Log.LogInfo(
-                    $"Open tranquilizer gun locker: prepared {items.Count} native key item(s).");
+                Plugin.Log.LogWarning("Open tranquilizer gun locker: rifle is unavailable.");
+                yield break;
             }
 
-            desk.set_open(true);
-            yield return new WaitForSecondsRealtime(0.35f);
-
-            bool open = desk.get_open() || (desk.keyDraggers != null && desk.keyDraggers.length > 0);
-            if (open)
+            if (IsUnlocked(rifle))
             {
                 Complete(TerroristAttackActionKind.OpenLocker);
-                Plugin.Log.LogInfo("Open tranquilizer gun locker: native locker is open.");
+                yield break;
             }
-            else
+
+            // The attack can hide KeyDesk even though the native key and rifle
+            // lock are available. Find the key through the existing native
+            // locker/paper sources and perform the key interaction first.
+            var key = FindTranqKey(border.booth);
+            if (key == null)
             {
-                Plugin.Log.LogWarning("Open tranquilizer gun locker: native locker did not open.");
+                Plugin.Log.LogWarning("Open tranquilizer gun locker: KeyTranq is not available.");
+                yield break;
             }
+
+            var start = key.autoUnclippedCenter();
+            if (start == null)
+            {
+                var rect = key.worldRect();
+                if (rect != null)
+                    start = new Game::app.vis.PointData(rect.x + rect.w / 2, rect.y + rect.h / 2);
+            }
+            var target = KeyholeTarget(rifle);
+            if (start == null || target == null)
+            {
+                Plugin.Log.LogWarning("Open tranquilizer gun locker: key or lock geometry is unavailable.");
+                yield break;
+            }
+
+            Plugin.Log.LogInfo(
+                $"Open tranquilizer gun locker: dragging KeyTranq from {start.x},{start.y} to {target.x},{target.y}.");
+            var drag = DocumentActionManager.DragWithNativeReact(key, start, target);
+            while (true)
+            {
+                bool moved;
+                object current;
+                try
+                {
+                    moved = drag.MoveNext();
+                    current = moved ? drag.Current : null;
+                }
+                catch (Exception ex)
+                {
+                    Plugin.Log.LogWarning($"Open tranquilizer gun locker: native key drag failed: {ex.Message}");
+                    break;
+                }
+                if (!moved)
+                    break;
+                yield return current;
+            }
+
+            if (!DocumentActionManager.nativeDragSucceeded)
+                Plugin.Log.LogWarning("Open tranquilizer gun locker: key drag did not complete; using the native unlock callback.");
+
+            // A synthetic drag can leave the visible key stuck on the wall even
+            // when the native lock accepts it. If the native state has not
+            // unlocked yet, invoke RifleButton's own unlocking state. This is
+            // the unlock step only; it does not select or grab the rifle.
+            if (!IsUnlocked(rifle))
+            {
+                try
+                {
+                    Plugin.Log.LogInfo(
+                        "Open tranquilizer gun locker: invoking native RifleButton unlocking state.");
+                    rifle.stater.go("unlocking", null);
+                }
+                catch (Exception ex)
+                {
+                    Plugin.Log.LogWarning($"Open tranquilizer gun locker: native unlocking state failed: {ex}");
+                    yield break;
+                }
+            }
+
+            float elapsed = 0f;
+            while (!IsUnlocked(rifle) && elapsed < 8f)
+            {
+                yield return new WaitForSecondsRealtime(0.1f);
+                elapsed += 0.1f;
+            }
+            if (!IsUnlocked(rifle))
+            {
+                Plugin.Log.LogWarning($"Open tranquilizer gun locker: rifle did not unlock; state={StateTag(rifle)}.");
+                yield break;
+            }
+
+            Complete(TerroristAttackActionKind.OpenLocker);
+            Plugin.Log.LogInfo(
+                "Open tranquilizer gun locker: native lock is unlocked; rifle remains unselected.");
         }
 
         private static IEnumerator GrabGunRoutine(Game::play.day.border.Border border)
@@ -322,88 +389,16 @@ namespace PapersPleaseIntegration.Patches
                 yield break;
             }
 
-            // If the key has not been inserted yet, perform the same native
-            // DeskItem drag as a manual player drag. The observed item-centered
-            // keyhole endpoint is rifle rect + (2,44).
             if (!IsUnlocked(rifle))
             {
-                var key = FindTranqKey(border.booth);
-                if (key == null)
-                {
-                    Plugin.Log.LogWarning("Grab the gun: KeyTranq is not available in the native locker.");
-                    yield break;
-                }
-
-                var start = key.autoUnclippedCenter();
-                if (start == null)
-                {
-                    var rect = key.worldRect();
-                    if (rect != null)
-                        start = new Game::app.vis.PointData(rect.x + rect.w / 2, rect.y + rect.h / 2);
-                }
-                var target = KeyholeTarget(rifle);
-                if (start == null || target == null)
-                {
-                    Plugin.Log.LogWarning("Grab the gun: key or keyhole geometry is unavailable.");
-                    yield break;
-                }
-
-                Plugin.Log.LogInfo(
-                    $"Grab the gun: dragging KeyTranq from {start.x},{start.y} to {target.x},{target.y}.");
-                var drag = DocumentActionManager.DragWithNativeReact(key, start, target);
-                while (true)
-                {
-                    bool moved;
-                    object current;
-                    try
-                    {
-                        moved = drag.MoveNext();
-                        current = moved ? drag.Current : null;
-                    }
-                    catch (Exception ex)
-                    {
-                        Plugin.Log.LogWarning($"Grab the gun: native key drag failed: {ex.Message}");
-                        yield break;
-                    }
-                    if (!moved)
-                        break;
-                    yield return current;
-                }
-
-                if (!DocumentActionManager.nativeDragSucceeded)
-                {
-                    Plugin.Log.LogWarning("Grab the gun: native KeyTranq drag did not complete.");
-                    yield break;
-                }
-                yield return new WaitForSecondsRealtime(0.2f);
-            }
-
-            // Unlocking is animated by RifleButton.react. Wait for the native
-            // UNLOCKED state rather than setting the state ourselves.
-            float elapsed = 0f;
-            while (!IsUnlocked(rifle) && elapsed < 8f)
-            {
-                yield return new WaitForSecondsRealtime(0.1f);
-                elapsed += 0.1f;
-            }
-            if (!IsUnlocked(rifle))
-            {
-                Plugin.Log.LogWarning($"Grab the gun: rifle did not unlock; state={StateTag(rifle)}.");
+                Plugin.Log.LogWarning("Grab the gun: unlock the locker before grabbing the rifle.");
                 yield break;
             }
 
-            // Inserting the key also completes the locker portion of the native
-            // interaction. This prevents a stale open-locker action after the
-            // direct KeyTranq drag, including when no KeyDesk was exposed.
-            Complete(TerroristAttackActionKind.OpenLocker);
-
-            if (!IsRifleSelected(border, rifle))
-            {
-                // This is the native click callback which selects the rifle and
-                // enables sniping; do not emulate selection or attack results.
-                border.rifleButton_onClick(rifle);
-                Plugin.Log.LogInfo("Grab the gun: invoked native rifle selection callback.");
-            }
+            // Grabbing is only the native selection callback. Unlocking belongs
+            // exclusively to OpenLockerRoutine above.
+            border.rifleButton_onClick(rifle);
+            Plugin.Log.LogInfo("Grab the gun: invoked native rifle selection callback.");
             yield return new WaitForSecondsRealtime(0.15f);
 
             if (IsRifleSelected(border, rifle))
@@ -421,28 +416,41 @@ namespace PapersPleaseIntegration.Patches
         {
             var rifle = border?.tranqRifleButton;
             var runner = border?.runningPerson;
-            if (rifle == null || runner == null || runner.isDead ||
-                !IsUnlocked(rifle) || !IsRifleSelected(border, rifle) || rifle.numBullets <= 0)
+            if (rifle == null || !IsUnlocked(rifle) ||
+                !IsRifleSelected(border, rifle) || rifle.numBullets <= 0)
             {
-                Plugin.Log.LogWarning("Shoot the terrorist: native rifle or runner is not ready.");
+                Plugin.Log.LogWarning("Shoot the terrorist: native rifle is not ready or has no ammo.");
                 yield break;
             }
 
-            var target = FindRunnerShotTarget(runner);
-            if (target == null)
+            var center = GetRunnerCenter(runner);
+            if (center == null && lastRunnerCenterBorder == border.Pointer &&
+                lastRunnerCenterDayId == border.day.id)
+                center = lastRunnerCenter;
+            if (center == null)
             {
-                Plugin.Log.LogWarning(
-                    $"Shoot the terrorist: no native hit point found for runner at {Point(runner.pos)}.");
+                Plugin.Log.LogWarning("Shoot the terrorist: no terrorist center or remembered target is available.");
                 yield break;
             }
+            lastRunnerCenter = center;
+            lastRunnerCenterBorder = border.Pointer;
+            lastRunnerCenterDayId = border.day.id;
+
+            // Half of the attempts deliberately aim at a random point on the
+            // 50-pixel circumference. Native snipe/checkSniped still decides
+            // the actual hit or miss; this only chooses the requested aim.
+            bool missAttempt = Random.NextDouble() < 0.5;
+            var target = missAttempt
+                ? RandomMissTarget(center)
+                : FindRunnerShotTarget(runner) ?? center;
 
             Plugin.Log.LogInfo(
-                $"Shoot the terrorist: native snipe target={target.x},{target.y}; " +
-                $"runner={runner.id}; runnerPos={Point(runner.pos)}; bullets={rifle.numBullets}.");
+                $"Shoot the terrorist: {(missAttempt ? "random-miss" : "centered")} attempt; " +
+                $"native snipe target={target.x},{target.y}; runner={runner?.id}; " +
+                $"runnerPos={Point(runner?.pos)}; bullets={rifle.numBullets}; missRadius=50.");
             try
             {
                 // Border.snipe performs the native bullet, scope, and hit checks.
-                // In particular, checkSniped remains the authority for a hit.
                 border.snipe(target);
             }
             catch (Exception ex)
@@ -451,9 +459,39 @@ namespace PapersPleaseIntegration.Patches
             }
 
             // Do not infer a hit or disarm result here. Native checkSniped and
-            // the attack-result tracker report the outcome; a missed shot leaves
-            // the action available while bullets and the runner remain.
+            // the attack-result tracker report the outcome. Shoot remains
+            // available while ammo remains, including after the terrorist is down.
             yield return new WaitForSecondsRealtime(0.1f);
+        }
+
+        private static Game::app.vis.PointData GetRunnerCenter(
+            Game::play.day.border.Person runner)
+        {
+            if (runner == null)
+                return null;
+            try
+            {
+                var center = new Game::app.vis.PointData(
+                    runner.get_centerX(), runner.get_centerY());
+                if (center != null)
+                    return center;
+            }
+            catch (Exception ex)
+            {
+                Plugin.Log.LogWarning($"Could not read runner center: {ex.Message}");
+            }
+            if (runner.pos != null)
+                return new Game::app.vis.PointData(runner.pos.x, runner.pos.y);
+            return null;
+        }
+
+        private static Game::app.vis.PointData RandomMissTarget(
+            Game::app.vis.PointData center)
+        {
+            double angle = Random.NextDouble() * Math.PI * 2.0;
+            return new Game::app.vis.PointData(
+                center.x + Math.Cos(angle) * 50.0,
+                center.y + Math.Sin(angle) * 50.0);
         }
 
         private static Game::app.vis.PointData FindRunnerShotTarget(
@@ -462,17 +500,7 @@ namespace PapersPleaseIntegration.Patches
             if (runner == null)
                 return null;
 
-            Game::app.vis.PointData center = null;
-            try
-            {
-                center = new Game::app.vis.PointData(
-                    runner.get_centerX(), runner.get_centerY());
-            }
-            catch (Exception ex)
-            {
-                Plugin.Log.LogWarning($"Could not read runner center: {ex.Message}");
-            }
-
+            var center = GetRunnerCenter(runner);
             if (center != null && SafeHitTest(runner, center))
                 return center;
 
@@ -530,14 +558,14 @@ namespace PapersPleaseIntegration.Patches
             {
                 var rect = rifle?.worldRect();
                 if (rect != null)
-                    return new Game::app.vis.PointData(rect.x + 2, rect.y + 44);
+                    return new Game::app.vis.PointData(rect.x + 22, rect.y + 44);
             }
             catch (Exception ex)
             {
                 Plugin.Log.LogWarning($"Could not read rifle keyhole geometry: {ex.Message}");
             }
             // Last observed successful manual KeyTranq drag endpoint.
-            return new Game::app.vis.PointData(538, 157);
+            return new Game::app.vis.PointData(558, 157);
         }
 
         private static Game::play.day.booth.KeyDesk GetKeyDesk(
@@ -701,17 +729,15 @@ namespace PapersPleaseIntegration.Patches
         {
             try
             {
-                var desk = GetKeyDesk(border.booth);
-                if (desk != null && (desk.get_open() ||
-                    (desk.keyDraggers != null && desk.keyDraggers.length > 0)))
-                    Complete(TerroristAttackActionKind.OpenLocker);
-
+                // The action sequence is driven by the rifle's native unlocked
+                // state, not by a key dragger or an open desk animation.
                 var rifle = border.tranqRifleButton;
                 if (rifle != null)
                 {
-                    if (IsUnlocked(rifle))
+                    bool unlocked = IsUnlocked(rifle);
+                    if (unlocked)
                         Complete(TerroristAttackActionKind.OpenLocker);
-                    if (IsRifleSelected(border, rifle))
+                    if (unlocked && IsRifleSelected(border, rifle))
                         Complete(TerroristAttackActionKind.GrabGun);
                     if (rifle.numBullets <= 0)
                         UnregisterAction(TerroristAttackActionKind.Shoot);
@@ -784,28 +810,61 @@ namespace PapersPleaseIntegration.Patches
             if (WebsocketConnection.Instance == null)
                 return;
 
-            var toRegister = new List<TerroristAttackAction>();
-            foreach (TerroristAttackActionKind kind in new[]
+            var rifle = border?.tranqRifleButton;
+            if (rifle == null)
             {
-                TerroristAttackActionKind.OpenLocker,
-                TerroristAttackActionKind.GrabGun,
-                TerroristAttackActionKind.Shoot
-            })
-            {
-                if (completed.Contains(kind) ||
-                    registeredActions.Exists(action => action.Kind == kind))
-                    continue;
-                var action = new TerroristAttackAction(border, kind);
-                registeredActions.Add(action);
-                toRegister.Add(action);
+                Unregister();
+                return;
             }
 
-            if (toRegister.Count > 0)
+            TerroristAttackActionKind? next = null;
+            if (!completed.Contains(TerroristAttackActionKind.OpenLocker))
             {
-                NeuroActionHandler.RegisterActions(toRegister.ToArray());
-                Plugin.Log.LogInfo(
-                    $"Registered terrorist attack actions: {string.Join(", ", toRegister.ConvertAll(action => action.Name).ToArray())}.");
+                if (IsUnlocked(rifle))
+                    Complete(TerroristAttackActionKind.OpenLocker);
+                else
+                    next = TerroristAttackActionKind.OpenLocker;
             }
+
+            if (next == null && completed.Contains(TerroristAttackActionKind.OpenLocker))
+            {
+                if (!completed.Contains(TerroristAttackActionKind.GrabGun))
+                {
+                    if (IsRifleSelected(border, rifle))
+                        Complete(TerroristAttackActionKind.GrabGun);
+                    else
+                        next = TerroristAttackActionKind.GrabGun;
+                }
+
+                if (next == null && completed.Contains(TerroristAttackActionKind.GrabGun) &&
+                    rifle.numBullets > 0 &&
+                    !completed.Contains(TerroristAttackActionKind.Shoot))
+                    next = TerroristAttackActionKind.Shoot;
+            }
+
+            if (next == null)
+            {
+                Unregister();
+                return;
+            }
+            RegisterOnly(next.Value, border);
+        }
+
+        private static void RegisterOnly(TerroristAttackActionKind kind,
+            Game::play.day.border.Border border)
+        {
+            foreach (var registered in registeredActions.ToArray())
+            {
+                if (registered.Kind != kind)
+                    UnregisterAction(registered.Kind);
+            }
+            if (registeredActions.Exists(action => action.Kind == kind))
+                return;
+
+            var action = new TerroristAttackAction(border, kind);
+            registeredActions.Add(action);
+            NeuroActionHandler.RegisterActions(action);
+            Plugin.Log.LogInfo($"Registered terrorist attack action: {action.Name}.");
         }
 
         private static void Complete(TerroristAttackActionKind kind)
@@ -849,6 +908,9 @@ namespace PapersPleaseIntegration.Patches
             busy = false;
             busyDayId = -1;
             busyBorderPointer = IntPtr.Zero;
+            lastRunnerCenter = null;
+            lastRunnerCenterBorder = IntPtr.Zero;
+            lastRunnerCenterDayId = -1;
             Plugin.Log.LogInfo($"Terrorist attack action tracker reset for day {dayId}.");
         }
     }

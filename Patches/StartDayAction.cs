@@ -13,6 +13,8 @@ namespace PapersPleaseIntegration.Patches
         private readonly Game::play.day.booth.Booth booth;
         private readonly Game::play.day.border.Border border;
         private readonly bool nextTraveller;
+        private static IntPtr debugAttackBorderPointer = IntPtr.Zero;
+        private static int debugAttackDayId = -1;
 
         public StartDayAction(Game::play.day.booth.Booth booth,
             Game::play.day.border.Border border, bool nextTraveller = false)
@@ -46,6 +48,8 @@ namespace PapersPleaseIntegration.Patches
                 // This is the same callback invoked by the megaphone click.
                 border.outerBoothButton_onClick(border.outerBoothButton);
                 Plugin.Log.LogInfo($"{Name} action: clicked the megaphone.");
+                if (!nextTraveller && booth.day?.id == 16)
+                    TriggerDay16BorderAttack(border);
                 if (nextTraveller)
                     StartDayActionManager.CompleteNextTraveller(booth.day?.id ?? -1);
                 else
@@ -54,6 +58,43 @@ namespace PapersPleaseIntegration.Patches
             catch (Exception ex)
             {
                 Plugin.Log.LogError($"Start day action failed: {ex}");
+            }
+        }
+
+        private static void TriggerDay16BorderAttack(
+            Game::play.day.border.Border border)
+        {
+            if (!Plugin.debug_trigger_day16_attack || border?.day?.id != 16 ||
+                border.havePanicked ||
+                (debugAttackBorderPointer == border.Pointer &&
+                 debugAttackDayId == border.day.id))
+                return;
+
+            // Keep this one-shot and border-scoped so retries cannot start a
+            // second runner or leave the normal next-traveller action changed.
+            debugAttackBorderPointer = border.Pointer;
+            debugAttackDayId = border.day.id;
+            try
+            {
+                Plugin.Log.LogInfo(
+                    "Start day debug: triggering the native day-16 runner attack.");
+
+                // The native scheduler also sets this flag. Set it first here
+                // to prevent a duplicate scheduled attack while the debug
+                // runner is started. The alarm hook opens the existing event
+                // context; do not panic the guards before the player can act.
+                if (!border.waitingForAttack)
+                {
+                    border.waitingForAttack = true;
+                    border.sendRunner();
+                }
+                border.playAlarmSound();
+            }
+            catch (Exception ex)
+            {
+                // A debug trigger must not prevent the normal Start day action
+                // from completing if a native attack object is not ready.
+                Plugin.Log.LogWarning($"Day-16 debug attack trigger failed: {ex}");
             }
         }
     }

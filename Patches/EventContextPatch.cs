@@ -17,6 +17,11 @@ namespace PapersPleaseIntegration.Patches
         private static int stateLoggedDay = -1;
         private static readonly HashSet<string> sentEvents = new();
         private static readonly List<KeyValuePair<string, string>> pendingBorderEvents = new();
+        private static Game::play.day.AttackResult pendingAttackResult;
+        private static int pendingAttackResultDayId = -1;
+        private static int pendingAttackResultDelay;
+        private static int reportedAttackResultDayId = -1;
+        private static bool attackUnderwayObserved;
         private static Game::play.day.border.Border activeBorder;
         private static Game::play.day.border.Person activeSpeechPerson;
         private static string activeSpeechTextId;
@@ -38,16 +43,20 @@ namespace PapersPleaseIntegration.Patches
             ResetIfNewDay(__instance.day.id);
 
             bool attackDay = IsAttackEvent(__instance.day);
+            bool nativeAttackUnderway = false;
             bool underway = false;
             try
             {
-                underway = __instance.autoIsAttackUnderway() || __instance.waitingForAttack;
+                nativeAttackUnderway = __instance.autoIsAttackUnderway();
+                underway = nativeAttackUnderway || __instance.waitingForAttack;
             }
             catch (Exception ex)
             {
                 Plugin.Log.LogWarning($"Border attack state check failed: {ex.Message}");
             }
             bool borderBusy = IsBorderBusy(__instance.booth);
+            if (attackDay && nativeAttackUnderway)
+                attackUnderwayObserved = true;
 
             if (stateLoggedDay != __instance.day.id)
             {
@@ -64,6 +73,7 @@ namespace PapersPleaseIntegration.Patches
                 BeginEvent(__instance.day.id, "border-start", null);
                 FlushPendingBorderEvents(__instance.day.id);
             }
+            FlushPendingAttackResult(__instance.day, nativeAttackUnderway);
         }
 
         [HarmonyPatch(typeof(Game::play.day.border.Border), "prepareForAttack")]
@@ -269,11 +279,81 @@ namespace PapersPleaseIntegration.Patches
             if (__instance == null)
                 return;
 
-            string text = AttackResultText(__0);
-            if (text != null)
-                ReportEvent(__instance.id, "attack-result-" + __instance.id, text);
+            // The setter can be called for a default/initial result as well as
+            // for the final outcome. Read the stored result after the native
+            // method so a lower-priority callback cannot replace a better one.
+            var nativeResult = __instance.attackResult ?? __0;
+            string text = AttackResultText(nativeResult);
+            Plugin.Log.LogInfo(
+                $"Native attack result for day {__instance.id}: callback={AttackResultTag(__0)}; " +
+                $"stored={AttackResultTag(nativeResult)}; eventActive={eventActive}.");
 
-            Plugin.Log.LogInfo($"Native attack result for day {__instance.id}: {__0}.");
+            if (!eventActive || currentDayId != __instance.id ||
+                reportedAttackResultDayId == __instance.id)
+                return;
+
+            if (text == null)
+            {
+                if (pendingAttackResultDayId == __instance.id)
+                    ClearPendingAttackResult();
+                return;
+            }
+
+            // Do not send the first result immediately. Later native callbacks
+            // (including SOLVED) replace this value until the attack ends.
+            pendingAttackResult = nativeResult;
+            pendingAttackResultDayId = __instance.id;
+            pendingAttackResultDelay = 30;
+        }
+
+        private static void FlushPendingAttackResult(Game::play.day.Day day,
+            bool nativeAttackUnderway)
+        {
+            if (day == null || !eventActive || currentDayId != day.id ||
+                pendingAttackResult == null || pendingAttackResultDayId != day.id ||
+                !attackUnderwayObserved)
+                return;
+
+            if (reportedAttackResultDayId == day.id)
+            {
+                ClearPendingAttackResult();
+                return;
+            }
+            if (nativeAttackUnderway)
+                return;
+            if (pendingAttackResultDelay > 0)
+            {
+                pendingAttackResultDelay--;
+                return;
+            }
+
+            var result = day.attackResult ?? pendingAttackResult;
+            string text = AttackResultText(result);
+            ClearPendingAttackResult();
+            if (text == null)
+                return;
+
+            reportedAttackResultDayId = day.id;
+            ReportEvent(day.id, "attack-result-" + day.id, text);
+        }
+
+        private static void ClearPendingAttackResult()
+        {
+            pendingAttackResult = null;
+            pendingAttackResultDayId = -1;
+            pendingAttackResultDelay = 0;
+        }
+
+        private static string AttackResultTag(Game::play.day.AttackResult result)
+        {
+            try
+            {
+                return result?.getTag() ?? "null";
+            }
+            catch (Exception ex)
+            {
+                return "error:" + ex.Message;
+            }
         }
 
         [HarmonyPatch(typeof(Game::play.day.BoothEngine), "handleTimeBombUnscrew")]
@@ -702,6 +782,9 @@ namespace PapersPleaseIntegration.Patches
             activeSpeechTextId = null;
             sentEvents.Clear();
             pendingBorderEvents.Clear();
+            ClearPendingAttackResult();
+            reportedAttackResultDayId = -1;
+            attackUnderwayObserved = false;
             ActionSuspension.SetEventSuspended(false);
             Plugin.Log.LogInfo($"Event tracker reset for day {dayId}.");
         }
