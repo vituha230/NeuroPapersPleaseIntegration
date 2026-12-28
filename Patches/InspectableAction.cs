@@ -474,6 +474,11 @@ namespace PapersPleaseIntegration.Patches
             string root = slash < 0 ? path : path.Substring(0, slash);
             string field = slash < 0 ? string.Empty : path.Substring(slash + 1);
 
+            // Citation papers and all of their marks are not comparison
+            // evidence, including indexed paths such as Citation_1/Message.
+            if (CitationContextPatch.IsCitationId(path))
+                return false;
+
             // Only the three criminal bulletin photographs are useful here.
             if (string.Equals(root, "Bulletin", StringComparison.OrdinalIgnoreCase))
                 return string.Equals(path, "Bulletin/Criminal0", StringComparison.OrdinalIgnoreCase) ||
@@ -624,25 +629,29 @@ namespace PapersPleaseIntegration.Patches
         private static int signatureDay = -1;
         private static IntPtr signatureBooth;
         private static IntPtr signatureTraveler;
+        private static int signaturePaperCount = -1;
         private static string signatureCache;
 
-        internal static string GetSignature(Game::play.day.booth.Booth booth)
+        internal static string GetSignature(
+            Game::play.day.booth.Booth booth, bool force = false)
         {
             // Paper definitions are comparatively expensive to walk. Registration
             // only needs a fresh signature a few times per second; validation and
             // execution still resolve names against the live catalog.
             int now = Environment.TickCount;
+            int paperCount = booth?.papers?.length ?? 0;
             var traveler = booth?.engine?.env?.traveler ?? booth?.get_boothEnv()?.traveler;
             IntPtr travelerPointer = traveler?.Pointer ?? IntPtr.Zero;
-            if (signatureCache != null && now - signatureTick < 250 &&
+            if (!force && signatureCache != null && now - signatureTick < 250 &&
                 signatureDay == booth?.day?.id && signatureBooth == booth?.Pointer &&
-                signatureTraveler == travelerPointer)
+                signatureTraveler == travelerPointer && signaturePaperCount == paperCount)
                 return signatureCache;
 
             signatureTick = now;
             signatureDay = booth?.day?.id ?? -1;
             signatureBooth = booth?.Pointer ?? IntPtr.Zero;
             signatureTraveler = travelerPointer;
+            signaturePaperCount = paperCount;
             // Only changes to options exposed by match_discrepancy should
             // re-register it. In particular, excluded plaques, keys, and
             // bulletin navigation must not cause registration churn.
@@ -1210,6 +1219,13 @@ namespace PapersPleaseIntegration.Patches
         private static IntPtr registeredRulesPointer;
         private static IntPtr registeredTravelerPointer;
         private static string registeredSignature;
+        private static bool discrepancyRefreshPending;
+
+        private static bool HasRulesAction =>
+            registeredActions.Any(action => action is CheckRulesAction);
+
+        private static bool HasDiscrepancyAction =>
+            registeredActions.Any(action => action is CheckDiscrepancyAction);
 
         [HarmonyPatch(typeof(Game::play.day.booth.Booth), "update")]
         [HarmonyPostfix]
@@ -1226,9 +1242,10 @@ namespace PapersPleaseIntegration.Patches
 
                 // The rulebook paper definition is enough for check rules.
                 // Its deskItem can legitimately be null while the book is
-                // docked or being inspected; that must not remove both actions.
+                // docked or being inspected; that must not remove either action.
                 var rules = InspectableCatalog.FindPaper(__instance, "Rules");
-                if (WebsocketConnection.Instance == null)
+                var connection = WebsocketConnection.Instance;
+                if (connection == null)
                 {
                     Unregister("websocket connection is unavailable");
                     return;
@@ -1236,33 +1253,80 @@ namespace PapersPleaseIntegration.Patches
                 IntPtr rulesPointer = rules?.Pointer ?? IntPtr.Zero;
 
                 var traveler = __instance.engine?.env?.traveler ?? __instance.get_boothEnv()?.traveler;
-                string signature = InspectableCatalog.GetSignature(__instance);
-                if (registeredActions.Count == 2 && registeredDayId == __instance.day.id &&
-                    registeredBoothPointer == __instance.Pointer &&
-                    registeredRulesPointer == rulesPointer &&
-                    registeredTravelerPointer == (traveler?.Pointer ?? IntPtr.Zero) &&
-                    registeredSignature == signature)
+                IntPtr travelerPointer = traveler?.Pointer ?? IntPtr.Zero;
+
+                if (registeredActions.Count > 0 &&
+                    (registeredDayId != __instance.day.id ||
+                     registeredBoothPointer != __instance.Pointer ||
+                     registeredRulesPointer != rulesPointer))
+                {
+                    Unregister("booth, day, or rulebook changed");
+                }
+
+                if (HasDiscrepancyAction && registeredTravelerPointer != travelerPointer)
+                    UnregisterDiscrepancy("traveller changed");
+
+                // RegisterActions merges with an already queued registration
+                // of the same name. Wait until queued unregister/register
+                // messages have drained before replacing an action, otherwise
+                // the queue can send the new register before the old unregister.
+                if (!HasRulesAction && connection.messageQueue != null &&
+                    connection.messageQueue.Count > 0)
                     return;
 
-                var actions = new INeuroAction[]
+                if (!HasRulesAction)
                 {
-                    new CheckRulesAction(__instance),
-                    new CheckDiscrepancyAction(__instance)
-                };
-                // The old rulebook and inspection commands only re-register
-                // when their identity changes. The SDK's RegisterActions
-                // replaces same-name actions and sends only actions/register;
-                // calling Unregister first can queue an unregister after the
-                // replacement when the catalog changes during traveller arrival.
-                NeuroActionHandler.RegisterActions(actions);
-                registeredActions.Clear();
-                registeredActions.AddRange(actions);
+                    var rulesAction = new CheckRulesAction(__instance);
+                    NeuroActionHandler.RegisterActions(rulesAction);
+                    registeredActions.Add(rulesAction);
+                    registeredDayId = __instance.day.id;
+                    registeredBoothPointer = __instance.Pointer;
+                    registeredRulesPointer = rulesPointer;
+                    Plugin.Log.LogInfo("Registered player action 'check_rules'.");
+                }
+
+                // Rules can be used before the traveller arrives. The
+                // discrepancy schema should normally be built from the
+                // documents that are actually present on the desk. The
+                // three-second fallback also covers travellers with no papers.
+                if (!DocumentActionManager.HasTravellerDocumentsOrArrivalTimedOut(__instance))
+                {
+                    if (HasDiscrepancyAction)
+                        UnregisterDiscrepancy("traveller documents are not available");
+                    registeredSignature = null;
+                    registeredTravelerPointer = IntPtr.Zero;
+                    discrepancyRefreshPending = false;
+                    return;
+                }
+
+                string signature = InspectableCatalog.GetSignature(__instance,
+                    force: !HasDiscrepancyAction && !discrepancyRefreshPending);
+                if (HasDiscrepancyAction && registeredSignature == signature &&
+                    !discrepancyRefreshPending)
+                    return;
+
+                if (connection.messageQueue != null && connection.messageQueue.Count > 0)
+                {
+                    discrepancyRefreshPending = true;
+                    return;
+                }
+
+                // The SDK replaces same-name actions internally but only sends
+                // actions/register. Explicitly unregister the old schema first;
+                // the queue was empty above, so unregister precedes register.
+                if (HasDiscrepancyAction)
+                    UnregisterDiscrepancy("discrepancy catalog changed");
+
+                var discrepancyAction = new CheckDiscrepancyAction(__instance);
+                NeuroActionHandler.RegisterActions(discrepancyAction);
+                registeredActions.Add(discrepancyAction);
                 registeredDayId = __instance.day.id;
                 registeredBoothPointer = __instance.Pointer;
                 registeredRulesPointer = rulesPointer;
-                registeredTravelerPointer = traveler?.Pointer ?? IntPtr.Zero;
+                registeredTravelerPointer = travelerPointer;
                 registeredSignature = signature;
-                Plugin.Log.LogInfo("Registered player actions 'check_rules' and 'match_discrepancy'.");
+                discrepancyRefreshPending = false;
+                Plugin.Log.LogInfo("Registered player action 'match_discrepancy'.");
             }
             catch (Exception ex)
             {
@@ -1302,12 +1366,27 @@ namespace PapersPleaseIntegration.Patches
             Unregister("action suspension");
         }
 
+        private static void UnregisterDiscrepancy(string reason = null)
+        {
+            var actions = registeredActions
+                .Where(action => action is CheckDiscrepancyAction).ToArray();
+            if (actions.Length > 0 && WebsocketConnection.Instance != null)
+                NeuroActionHandler.UnregisterActions(actions);
+            registeredActions.RemoveAll(action => action is CheckDiscrepancyAction);
+            registeredSignature = null;
+            registeredTravelerPointer = IntPtr.Zero;
+            discrepancyRefreshPending = false;
+            if (actions.Length > 0 && !string.IsNullOrWhiteSpace(reason))
+                Plugin.Log.LogInfo(
+                    $"Unregistered player action 'match_discrepancy': {reason}.");
+        }
+
         private static void Unregister(string reason = null)
         {
-            bool hadActions = registeredActions.Count > 0;
-            if (hadActions && WebsocketConnection.Instance != null)
-                NeuroActionHandler.UnregisterActions(registeredActions);
-            if (hadActions && !string.IsNullOrWhiteSpace(reason))
+            var actions = registeredActions.ToArray();
+            if (actions.Length > 0 && WebsocketConnection.Instance != null)
+                NeuroActionHandler.UnregisterActions(actions);
+            if (actions.Length > 0 && !string.IsNullOrWhiteSpace(reason))
                 Plugin.Log.LogInfo(
                     $"Unregistered player actions 'check_rules' and 'match_discrepancy': {reason}.");
             registeredActions.Clear();
@@ -1316,6 +1395,7 @@ namespace PapersPleaseIntegration.Patches
             registeredRulesPointer = IntPtr.Zero;
             registeredTravelerPointer = IntPtr.Zero;
             registeredSignature = null;
+            discrepancyRefreshPending = false;
         }
     }
 

@@ -508,6 +508,25 @@ namespace PapersPleaseIntegration.Patches
             return true;
         }
 
+        internal static bool HasTravellerDocumentsOrArrivalTimedOut(
+            Game::play.day.booth.Booth booth)
+        {
+            if (GetTravelerDocuments(booth, includeAdditional: true,
+                includeEzic: true).Count > 0)
+                return true;
+
+            // Some travellers have no initial papers. Keep the discrepancy
+            // action available for those travellers after a short arrival
+            // grace period instead of waiting forever for documents.
+            IntPtr travelerPointer = booth?.engine?.env?.traveler?.Pointer ?? IntPtr.Zero;
+            if (travelerPointer == IntPtr.Zero)
+                travelerPointer = booth?.travelerEnt?.traveler?.Pointer ?? IntPtr.Zero;
+            return arrivalDayId == booth?.day?.id &&
+                travelerPointer != IntPtr.Zero &&
+                arrivalTravelerPointer == travelerPointer &&
+                Time.realtimeSinceStartup - arrivalContextStartedAt >= 3f;
+        }
+
         private static List<Game::play.day.booth.Paper> GetTravelerDocuments(
             Game::play.day.booth.Booth booth, bool includeAdditional = false,
             bool includeEzic = false)
@@ -582,7 +601,9 @@ namespace PapersPleaseIntegration.Patches
 
         private static void TrackArrivalContext(Game::play.day.booth.Booth booth)
         {
-            if (booth?.day == null || booth.papers?.length <= 0)
+            // Track arrivals even with an empty paper list: a traveller with
+            // no documents still needs the discrepancy-action timeout fallback.
+            if (booth?.day == null)
                 return;
 
             RememberDayStartPapers(booth);
