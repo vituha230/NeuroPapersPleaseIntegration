@@ -67,6 +67,7 @@ namespace PapersPleaseIntegration.Patches
             if (speakerIsPrisonGuard &&
                 (dayId == 13 || IsCalensk(__instance.day, traveler)))
                 prisonGuardName = "Calensk";
+            RestoreKnownFriendlyGuardName(__instance.day, traveler);
             PokeManager.SetGuardDialogueActive(dayId, speakerIsPrisonGuard);
             PokeManager.SetOfficerDialogueActive(dayId, speakerIsOfficer || speakerIsInvestigator);
             if (speakerIsPrisonGuard)
@@ -144,7 +145,10 @@ namespace PapersPleaseIntegration.Patches
                 return string.IsNullOrWhiteSpace(prisonGuardName) ? "Calensk" : prisonGuardName;
             if ((speakerDayId == booth.day.id && speakerIsPrisonGuard) ||
                 (traveler != null && IsPrisonGuard(booth.day, traveler)))
+            {
+                RestoreKnownFriendlyGuardName(booth.day, traveler);
                 return GetPrisonGuardSpeakerName();
+            }
             if ((speakerDayId == booth.day.id && speakerIsInvestigator) ||
                 (traveler != null && IsInvestigator(booth.day, traveler)))
                 return "Investigator";
@@ -241,6 +245,7 @@ namespace PapersPleaseIntegration.Patches
                 speakerIsInvestigator = false;
                 speakerIsEzicAgent = false;
                 prisonGuardName = null;
+                RestoreKnownFriendlyGuardName(day, traveler);
                 PokeManager.SetGuardDialogueActive(dayId, false);
                 PokeManager.SetOfficerDialogueActive(dayId, false);
             }
@@ -260,6 +265,7 @@ namespace PapersPleaseIntegration.Patches
                 if ((dayId == 13 || IsCalensk(day, traveler)) &&
                     string.IsNullOrWhiteSpace(prisonGuardName))
                     prisonGuardName = "Calensk";
+                RestoreKnownFriendlyGuardName(day, traveler);
                 PokeManager.SetGuardDialogueActive(dayId, true);
             }
 
@@ -318,6 +324,33 @@ namespace PapersPleaseIntegration.Patches
             return string.IsNullOrWhiteSpace(prisonGuardName)
                 ? "Military Person"
                 : prisonGuardName + " (guard)";
+        }
+
+        private static void RestoreKnownFriendlyGuardName(
+            Game::play.day.Day day, Game::play.day.Traveler traveler)
+        {
+            if (!string.IsNullOrWhiteSpace(prisonGuardName))
+                return;
+
+            string specId = traveler?.specId;
+            if (string.IsNullOrWhiteSpace(specId))
+            {
+                try
+                {
+                    specId = day?.getNextTravelerId();
+                }
+                catch (Exception)
+                {
+                }
+            }
+
+            // These are separate native friendly-guard appearances, not a
+            // single generic guard. The script identifies both appearances as
+            // Sergiu; mapping the IDs also works when day 19 is started
+            // directly, before this process has heard his introduction.
+            if (string.Equals(specId, "FRIENDLY_GUARD0", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(specId, "FRIENDLY_GUARD1", StringComparison.OrdinalIgnoreCase))
+                prisonGuardName = "Sergiu";
         }
 
         private static bool IsCalensk(Game::play.day.Day day,

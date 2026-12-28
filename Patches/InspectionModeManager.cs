@@ -1399,8 +1399,24 @@ namespace PapersPleaseIntegration.Patches
             Plugin.Log.LogInfo($"Check discrepancy pair: left={pair.left}; right={pair.right}; " +
                 $"firstVisible={HasVisibleInspectable(activeBooth, automaticFirstPath)}; " +
                 $"secondVisible={HasVisibleInspectable(activeBooth, automaticSecondPath)}.");
+            // The game's high-level inspection planner owns opening the UI,
+            // exposing papers, turning pages, and selecting both fields. Do
+            // not mix it with getNextInspectableClick: doing so can make the
+            // planner alternate the same document between the desk and the
+            // working zone. On a crowded desk, tidy it first just as the
+            // native auto-player does.
+            bool cleanupDone = activeUi?.get_open() == true;
+            bool tidying = env.get_hasCarousel() && !cleanupDone;
+            string[] requestedPapers =
+            {
+                automaticFirstPath.Split('/')[0],
+                automaticSecondPath.Split('/')[0]
+            };
+            string[] onDesk = Array.Empty<string>();
+            int pushedAway = 0;
+            var movementDragCounts = new Dictionary<string, int>();
             Game::test.auto.DeskItemDrag drag = null;
-            for (int step = 0; step < 120; step++)
+            for (int step = 0; step < 240; step++)
             {
                 if (!IsCurrent(generation))
                     yield break;
@@ -1411,29 +1427,70 @@ namespace PapersPleaseIntegration.Patches
                     activeUi = nativeBooth.inspectUi;
                 }
 
-                // getNextInspectableClick can return a whole-document
-                // exposure drag when one of the requested papers is still
-                // docked. Let the high-level planner open inspection, expose
-                // that paper, and turn pages first. Only use the field-specific
-                // planner after both requested marks are actually visible.
                 bool firstVisible = HasVisibleInspectable(activeBooth, automaticFirstPath);
                 bool secondVisible = HasVisibleInspectable(activeBooth, automaticSecondPath);
-                bool bothFieldsVisible = firstVisible && secondVisible &&
-                    activeUi?.get_open() == true;
-                string planner = "document";
-                drag = bothFieldsVisible
-                    ? env.getNextInspectableClick(
-                        automaticFirstPath, automaticSecondPath, null)
-                    : null;
-                if (bothFieldsVisible && drag != null)
-                    planner = "field";
-                if (drag == null)
+                string planner;
+                if (tidying)
                 {
+                    drag = env.carouselHasFloatingDeskItems()
+                        ? env.carouselGetNextDeskItemUnfloatClick()
+                        : env.getNextDeskItemCleanupDrag();
+                    planner = "cleanup";
+                    if (drag == null)
+                    {
+                        tidying = false;
+                        cleanupDone = true;
+                        continue;
+                    }
+                }
+                else
+                {
+                    // If making room for one requested paper repeatedly pushes
+                    // the other one away, stop instead of dragging forever.
+                    // The cleanup phase above handles the crowded-desk case;
+                    // this is a final guard for an already-open or unusual UI.
+                    var papers = new List<string>();
+                    foreach (string id in requestedPapers)
+                    {
+                        var item = env.findDeskItemWithId(id);
+                        if (item?.get_isOnDesk() == true && !papers.Contains(id))
+                            papers.Add(id);
+                    }
+                    foreach (string id in onDesk)
+                    {
+                        if (!papers.Contains(id))
+                            pushedAway++;
+                    }
+                    onDesk = papers.ToArray();
+                    if (!cleanupDone && pushedAway >= 2)
+                    {
+                        FailAutomaticComparison(
+                            "the requested papers kept being pushed off the desk; inspection was stopped safely.");
+                        yield break;
+                    }
+
                     drag = env.getNextInspectDrag(pair);
                     planner = "document";
+                    if (drag == null)
+                        break;
                 }
-                if (drag == null)
-                    break;
+
+                // A repeated movement with identical endpoints is another
+                // no-progress signal. Clicks are excluded because a native
+                // next-page button can legitimately be used more than once.
+                if (drag.get_hasMovement())
+                {
+                    string signature = $"{drag.p0?.x},{drag.p0?.y}->{drag.p1?.x},{drag.p1?.y}";
+                    movementDragCounts.TryGetValue(signature, out int count);
+                    count++;
+                    movementDragCounts[signature] = count;
+                    if (count >= 4)
+                    {
+                        FailAutomaticComparison(
+                            "the native inspection planner repeated the same document drag; inspection was stopped safely.");
+                        yield break;
+                    }
+                }
 
                 Plugin.Log.LogInfo(
                     $"Check discrepancy native step {step} ({planner}): p0={drag.p0?.x},{drag.p0?.y}; " +
