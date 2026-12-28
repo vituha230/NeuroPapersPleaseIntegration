@@ -1233,17 +1233,20 @@ namespace PapersPleaseIntegration.Patches
             return decision == "Do nothing" || decision == "Interrogate";
         }
 
-        private static int BeginChoiceProcessing()
+        private static int BeginChoiceProcessing(bool finalizeForcedChoice = true)
         {
             decisionBusy = true;
             choiceBusy = true;
 
-            // ActionWindowResponse ends the decision window before Execute.
-            // End it defensively for direct callers too, then make the accepted
-            // choice final by suspending and unregistering the complete action
-            // set before starting either completion routine.
-            EndCurrentWindow();
-            ActionSuspension.FinalizeForcedChoice();
+            if (finalizeForcedChoice)
+            {
+                // ActionWindowResponse ends the decision window before Execute.
+                // End it defensively for direct callers too, then make the accepted
+                // choice final by suspending and unregistering the complete action
+                // set before starting either completion routine.
+                EndCurrentWindow();
+                ActionSuspension.FinalizeForcedChoice();
+            }
             return ++choiceGeneration;
         }
 
@@ -1252,10 +1255,11 @@ namespace PapersPleaseIntegration.Patches
             if (!sessionActive || activeUi == null || decisionActive || decisionBusy)
                 return;
 
-            // Do not create an ActionWindow or send a forced Neuro message.
-            // Reuse the native-button wait, action/poke suspension, and native
-            // UI cleanup used by the legacy Interrogate action.
-            int generation = BeginChoiceProcessing();
+            // Do not create an ActionWindow, send a forced Neuro message, or
+            // suspend/unregister the normal action set for this automatic path.
+            // Reuse the native-button wait and native UI cleanup used by the
+            // legacy Interrogate action; existing comparison suspension is unchanged.
+            int generation = BeginChoiceProcessing(false);
             EnsureCoroutineHost();
             MainThreadUtil.Instance.StartCoroutine(InterrogateAfterChoice(generation));
             Plugin.Log.LogInfo(
