@@ -52,7 +52,7 @@ namespace PapersPleaseIntegration.Patches
             };
 
         internal const string PassportCountryPath = "Passport/Country";
-        private const string PassportCountryTargetPath = "Passport/Passport";
+        private const string PassportCountryTargetPath = "Passport";
 
         internal static Game::play.day.booth.Paper FindPaper(
             Game::play.day.booth.Booth booth, string id)
@@ -295,7 +295,7 @@ namespace PapersPleaseIntegration.Patches
 
             target = string.Equals(root, "Passport", StringComparison.OrdinalIgnoreCase)
                 ? PassportCountryTargetPath
-                : $"{root}/Passport";
+                : root;
             return true;
         }
 
