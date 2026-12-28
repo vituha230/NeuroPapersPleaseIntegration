@@ -1075,7 +1075,7 @@ namespace PapersPleaseIntegration.Patches
             if (criminalIndex < 0)
                 return null;
 
-            return $"This traveller looks similar to Criminal{criminalIndex} from the wanted list...";
+            return $"This traveller looks similar to [Bulletin/Criminal{criminalIndex}] from the wanted list...";
         }
 
         private static string ArrivalDocumentName(Game::play.day.booth.Paper paper)
