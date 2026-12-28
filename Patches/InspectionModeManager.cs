@@ -1477,6 +1477,31 @@ namespace PapersPleaseIntegration.Patches
                     activeUi = nativeBooth.inspectUi;
                 }
 
+                // The reference PaperReader/Inspector loops wait for native
+                // booth animations as well as AutoInput. Finishing the input
+                // drag alone can leave the desk in a stale state, causing the
+                // next planner call to reverse the previous drag.
+                int idleFrames = 0;
+                while (IsCurrent(generation) && idleFrames++ < 360)
+                {
+                    bool inputRunning = InspectionNativeBridge.Input != null &&
+                        InspectionNativeBridge.Input.get_running();
+                    bool boothWaiting = env.hasBooth() &&
+                        env.isBoothWaitingOnSomething();
+                    if (!inputRunning && !boothWaiting)
+                        break;
+                    yield return null;
+                }
+                if (!IsCurrent(generation))
+                    yield break;
+                if ((InspectionNativeBridge.Input != null &&
+                     InspectionNativeBridge.Input.get_running()) ||
+                    (env.hasBooth() && env.isBoothWaitingOnSomething()))
+                {
+                    FailAutomaticComparison("native inspection drag did not become idle.");
+                    yield break;
+                }
+
                 bool firstVisible = HasVisibleInspectable(activeBooth, automaticFirstPath);
                 bool secondVisible = HasVisibleInspectable(activeBooth, automaticSecondPath);
                 string planner;
