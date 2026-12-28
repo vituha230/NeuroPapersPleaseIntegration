@@ -765,6 +765,12 @@ namespace PapersPleaseIntegration.Patches
             if (string.IsNullOrWhiteSpace(requested))
                 return null;
 
+            // Resolve native aliases before matching display labels. The enum
+            // catalog also contains Passport/Country as a label, but the native
+            // inspectable and comparison planner use the whole Passport fact.
+            if (TryResolvePassportCountryAlias(booth, requested, out string aliasTarget))
+                return aliasTarget;
+
             // Enum mode exposes friendly transcript labels. Normalize both
             // sides so the existing whitespace/case-insensitive argument
             // handling also works for those labels.
@@ -790,9 +796,6 @@ namespace PapersPleaseIntegration.Patches
                 {
                 }
             }
-
-            if (TryResolvePassportCountryAlias(booth, requested, out string aliasTarget))
-                return aliasTarget;
 
             var paths = GetAllPaths(booth);
             var exact = paths.FirstOrDefault(path =>
