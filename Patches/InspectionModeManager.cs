@@ -1445,8 +1445,19 @@ namespace PapersPleaseIntegration.Patches
                 activeUi = nativeBooth.inspectUi;
             }
 
-            var pair = new Game::data.CorrelationPair(automaticFirstPath, automaticSecondPath);
+            // The reference Desk.Comparisons routine sorts every pair
+            // ordinal before constructing CorrelationPair. Native inspection
+            // planning is order-sensitive: reversing Passport/... and
+            // IdCard/... makes it shuttle the passport instead of selecting
+            // the requested fields. Keep the requested order for messages,
+            // but give the native planner its canonical order.
+            string plannerFirstPath = automaticFirstPath;
+            string plannerSecondPath = automaticSecondPath;
+            if (string.CompareOrdinal(plannerFirstPath, plannerSecondPath) > 0)
+                (plannerFirstPath, plannerSecondPath) = (plannerSecondPath, plannerFirstPath);
+            var pair = new Game::data.CorrelationPair(plannerFirstPath, plannerSecondPath);
             Plugin.Log.LogInfo($"Match discrepancy pair: left={pair.left}; right={pair.right}; " +
+                $"requestedLeft={automaticFirstPath}; requestedRight={automaticSecondPath}; " +
                 $"firstVisible={HasVisibleInspectable(activeBooth, automaticFirstPath)}; " +
                 $"secondVisible={HasVisibleInspectable(activeBooth, automaticSecondPath)}.");
             // The game's high-level inspection planner owns opening the UI,
