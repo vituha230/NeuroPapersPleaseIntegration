@@ -731,7 +731,7 @@ namespace PapersPleaseIntegration.Patches
             if (string.IsNullOrWhiteSpace(list))
                 return;
 
-            SendArrivalContext(booth, arrivalDocuments);
+            SendArrivalContext(booth, arrivalDocuments, includeTravellerMeasurements: true);
             travellerReadyDayId = booth.day.id;
             foreach (var paper in arrivalDocuments)
             {
@@ -1057,7 +1057,7 @@ namespace PapersPleaseIntegration.Patches
         }
 
         private static void SendArrivalContext(Game::play.day.booth.Booth booth,
-            List<Game::play.day.booth.Paper> papers)
+            List<Game::play.day.booth.Paper> papers, bool includeTravellerMeasurements = false)
         {
             string wantedHint = GetWantedCriminalHint(booth);
             var otherPapers = papers.FindAll(paper => !IsVisaSlip(paper));
@@ -1068,6 +1068,12 @@ namespace PapersPleaseIntegration.Patches
                 string message = $"{speaker} put {list} on the counter";
                 if (!string.IsNullOrEmpty(wantedHint))
                     message += ". " + wantedHint;
+                if (includeTravellerMeasurements)
+                {
+                    string measurements = GetOrdinaryTravellerMeasurements(booth, speaker);
+                    if (!string.IsNullOrWhiteSpace(measurements))
+                        message += ". " + measurements;
+                }
                 NeuroContext.Support(message, false);
             }
 
@@ -1077,6 +1083,26 @@ namespace PapersPleaseIntegration.Patches
                 if (!string.IsNullOrEmpty(wantedHint))
                     message += ". " + wantedHint;
                 NeuroContext.Support(message, false);
+            }
+        }
+
+        private static string GetOrdinaryTravellerMeasurements(
+            Game::play.day.booth.Booth booth, string speaker)
+        {
+            if (!string.Equals(speaker, "Traveller", StringComparison.Ordinal))
+                return null;
+
+            try
+            {
+                var traveler = booth?.engine?.env?.traveler ?? booth?.travelerEnt?.traveler;
+                if (traveler == null || traveler.get_isSpecial())
+                    return null;
+                return NeuroContext.GetWeightAndHeightText(booth);
+            }
+            catch (Exception ex)
+            {
+                Plugin.Log.LogWarning($"Could not read ordinary traveller measurements: {ex.Message}");
+                return null;
             }
         }
 
