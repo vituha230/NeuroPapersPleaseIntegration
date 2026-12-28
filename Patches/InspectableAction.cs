@@ -1123,12 +1123,7 @@ namespace PapersPleaseIntegration.Patches
         }
 
         public override string Name => ActionNames.Normalize("Match discrepancy");
-        protected override string Description =>
-            "Highlight found discrepancies.\n" +
-            "Transcript choices are labeled by speech position and fact, such as Transcript / Speech0 (speech purpose).\n" +
-            "Inspectables that are always available (Counter group): " +
-            InspectableCatalog.CounterInspectableTags +
-            "\n(you can use check_rules action to get correct rules labels to match)";
+        protected override string Description => "Highlight found discrepancies.";
 
         protected override JsonSchema Schema
         {
