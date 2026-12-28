@@ -44,13 +44,13 @@ namespace PapersPleaseIntegration.Patches
             get
             {
                 if (reason)
-                    return "Stamp the visa document with a reason for denial";
+                    return "Stamp the visa document with a reason for denial (use check_discrepancy action to find discrepancies before use)";
                 if (Approved)
                     return "Stamp the visa document as approved";
 
                 string description = "Stamp the visa document as denied";
                 if (booth?.day != null && booth.day.id >= 18)
-                    description += ". Current day rules require you to stamp reason for denial if entry is denied (use check_discrepancy action)";
+                    description += ". Current day rules require you to stamp reason for denial if entry is denied (use reason_for_denial action)";
                 return description;
             }
         }
@@ -59,10 +59,10 @@ namespace PapersPleaseIntegration.Patches
         protected override ExecutionResult Validate(ActionJData actionData)
         {
             if (reason && !StampActionManager.CanUseReasonStamp(booth, paper))
-                return ExecutionResult.Failure("Cannot give reason for denial yet. Need to match discrepancies first");
+                return ExecutionResult.Failure("Cannot give reason for denial yet. Need to match discrepancies first (use check_discrepancy action)");
             if (DocumentActionManager.IsDragInProgress || DocumentActionManager.IsInspectionBusy ||
                 GiveBackActionManager.IsBusy)
-                return ExecutionResult.Failure("Another document action is still in progress.");
+                return ExecutionResult.Failure("Another document action is still in progress, wait a little");
             return ExecutionResult.Success("Processing...");
         }
 
