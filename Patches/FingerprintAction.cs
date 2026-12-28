@@ -21,7 +21,7 @@ namespace PapersPleaseIntegration.Patches
             this.booth = booth;
         }
 
-        public override string Name => "Fingerprint";
+        public override string Name => ActionNames.Normalize("Fingerprint");
         protected override string Description => "Use the native Fingerprint button.";
         protected override JsonSchema Schema => null;
 

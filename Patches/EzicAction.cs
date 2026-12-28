@@ -41,9 +41,9 @@ namespace PapersPleaseIntegration.Patches
         internal IntPtr PaperPointer => paper.Pointer;
         internal EzicItemKind ItemKind => kind;
 
-        public override string Name => giveBack
+        public override string Name => ActionNames.Normalize(giveBack
             ? $"Give {FriendlyName(kind)} to traveller"
-            : $"Turn the {FriendlyName(kind)}";
+            : $"Turn the {FriendlyName(kind)}");
 
         protected override string Description => giveBack
             ? $"Return the {FriendlyName(kind)} to the traveller."

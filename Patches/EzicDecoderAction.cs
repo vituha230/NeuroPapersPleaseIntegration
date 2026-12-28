@@ -41,10 +41,10 @@ namespace PapersPleaseIntegration.Patches
             get
             {
                 if (kind == EzicDecoderActionKind.Inspect)
-                    return "Inspect Ezic Decoder";
+                    return ActionNames.Normalize("Inspect Ezic Decoder");
                 if (kind == EzicDecoderActionKind.Align)
-                    return "Align Ezic Decoder with passport";
-                return "give ezic decoder to traveller";
+                    return ActionNames.Normalize("Align Ezic Decoder with passport");
+                return ActionNames.Normalize("give ezic decoder to traveller");
             }
         }
 

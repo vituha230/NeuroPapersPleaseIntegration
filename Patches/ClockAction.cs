@@ -18,7 +18,7 @@ namespace PapersPleaseIntegration.Patches
             this.booth = booth;
         }
 
-        public override string Name => "Check clock";
+        public override string Name => ActionNames.Normalize("Check clock");
 
         protected override string Description => "Get the current game time and date";
 
@@ -47,7 +47,7 @@ namespace PapersPleaseIntegration.Patches
             this.booth = booth;
         }
 
-        public override string Name => "Check weight and height";
+        public override string Name => ActionNames.Normalize("Check weight and height");
 
         protected override string Description => "Get the current traveller's weight and height";
 

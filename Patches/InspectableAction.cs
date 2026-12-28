@@ -319,6 +319,18 @@ namespace PapersPleaseIntegration.Patches
             return signatureCache;
         }
 
+        internal static string NormalizeRequestedPath(string name)
+        {
+            if (string.IsNullOrWhiteSpace(name))
+                return null;
+
+            // Players may type "Entry Permit / ExpirationDate" or change
+            // casing. Keep the native path's canonical casing for execution,
+            // but ignore whitespace and case while resolving it.
+            var withoutWhitespace = new string(name.Where(c => !char.IsWhiteSpace(c)).ToArray());
+            return withoutWhitespace.Trim().Trim('[', ']').Trim().Replace('\\', '/');
+        }
+
         internal static string GetMissingDocumentError(
             Game::play.day.booth.Booth booth, string first, string second)
         {
@@ -326,7 +338,7 @@ namespace PapersPleaseIntegration.Patches
             {
                 if (string.IsNullOrWhiteSpace(requested))
                     continue;
-                string normalized = requested.Trim().Trim('[', ']').Replace('\\', '/');
+                string normalized = NormalizeRequestedPath(requested);
                 int slash = normalized.IndexOf('/');
                 if (slash <= 0 || slash == normalized.Length - 1)
                     continue;
@@ -406,16 +418,47 @@ namespace PapersPleaseIntegration.Patches
             if (string.IsNullOrWhiteSpace(name))
                 return null;
 
-            string requested = name.Trim().Trim('[', ']').Trim().Replace('\\', '/');
+            string requested = NormalizeRequestedPath(name);
+            if (string.IsNullOrWhiteSpace(requested))
+                return null;
             var paths = GetAllPaths(booth);
             var exact = paths.FirstOrDefault(path =>
-                string.Equals(path, requested, StringComparison.OrdinalIgnoreCase));
+                string.Equals(NormalizeRequestedPath(path), requested, StringComparison.OrdinalIgnoreCase));
             if (exact != null)
                 return exact;
 
             int slash = requested.IndexOf('/');
             if (slash <= 0 || slash == requested.Length - 1)
                 return null;
+
+            // Paper definitions and native visible inspectables do not always
+            // expose inner document marks before inspection. The fact map still
+            // contains those values, so accept a typed native path even when it
+            // was omitted from GetAllPaths (for example Passport/ExpirationDate).
+            try
+            {
+                var env = booth?.engine?.env ?? booth?.get_boothEnv();
+                if (env?.facts?.getValue(requested) != null)
+                    return requested;
+
+                // The fact map is the fallback for fields omitted from the
+                // visible catalog. Find its canonical key case-insensitively
+                // instead of passing the player's spelling to native code.
+                var map = env?.facts?.facts;
+                if (map?._keys != null)
+                {
+                    for (int i = 0; i < map._keys.Length; i++)
+                    {
+                        string path = map._keys[i]?.ToString();
+                        if (string.Equals(NormalizeRequestedPath(path), requested,
+                            StringComparison.OrdinalIgnoreCase))
+                            return path;
+                    }
+                }
+            }
+            catch (Exception)
+            {
+            }
 
             string root = requested.Substring(0, slash);
             string field = requested.Substring(slash + 1);
@@ -644,7 +687,7 @@ namespace PapersPleaseIntegration.Patches
             this.booth = booth;
         }
 
-        public override string Name => "check rules";
+        public override string Name => ActionNames.Normalize("check rules");
         protected override string Description =>
             "Dump every inspectable rulebook field without opening the rulebook.";
         protected override JsonSchema Schema => null;
@@ -677,43 +720,51 @@ namespace PapersPleaseIntegration.Patches
             this.booth = booth;
         }
 
-        public override string Name => "Check discrepancy";
+        public override string Name => ActionNames.Normalize("Check discrepancy");
         protected override string Description =>
-            "Open inspection mode, select two internal inspectable names, and compare them automatically.\n" +
+            "Open inspection mode and compare two native inspectable paths entered as first and second.\n" +
+            "For example: first=Booth/Clock, second=Passport/ExpirationDate.\n" +
             "Inspectables that are always available (Counter group): " +
             InspectableCatalog.CounterInspectableTags;
 
-        protected override JsonSchema Schema
+        protected override JsonSchema Schema => new JsonSchema
         {
-            get
+            Type = JsonSchemaType.Object,
+            Required = new List<string> { "first", "second" },
+            Properties = new Dictionary<string, JsonSchema>
             {
-                var paths = InspectableCatalog.GetAllPaths(booth);
-                JsonSchema pathSchema = paths.Count == 0
-                    ? QJS.Type(JsonSchemaType.String)
-                    : QJS.Enum(paths);
-                return new JsonSchema
-                {
-                    Type = JsonSchemaType.Object,
-                    Required = new List<string> { "first", "second" },
-                    Properties = new Dictionary<string, JsonSchema>
-                    {
-                        ["first"] = pathSchema,
-                        ["second"] = pathSchema
-                    }
-                };
+                // Do not use QJS.Enum here. The catalog depends on which papers
+                // and pages are currently visible, so it can omit valid document
+                // fields and prevent the player from entering them. Validation
+                // below still requires both paths to exist as native facts or
+                // inspectables.
+                ["first"] = QJS.Type(JsonSchemaType.String),
+                ["second"] = QJS.Type(JsonSchemaType.String)
             }
+        };
+
+        private static string GetArgument(ActionJData actionData, params string[] names)
+        {
+            if (actionData?.Data is Newtonsoft.Json.Linq.JObject obj)
+            {
+                foreach (var property in obj.Properties())
+                {
+                    if (names.Any(name => string.Equals(property.Name.Trim(), name,
+                        StringComparison.OrdinalIgnoreCase)))
+                        return property.Value?.ToString();
+                }
+            }
+            return null;
         }
 
         protected override ExecutionResult Validate(ActionJData actionData,
             out CheckDiscrepancyData parsedData)
         {
             parsedData = null;
-            string first = actionData.GetValue<string>("first") ??
-                actionData.GetValue<string>("firstFact") ??
-                actionData.GetValue<string>("fact1");
-            string second = actionData.GetValue<string>("second") ??
-                actionData.GetValue<string>("secondFact") ??
-                actionData.GetValue<string>("fact2");
+            string first = GetArgument(actionData, "first", "firstFact", "fact1");
+            string second = GetArgument(actionData, "second", "secondFact", "fact2");
+            first = InspectableCatalog.NormalizeRequestedPath(first);
+            second = InspectableCatalog.NormalizeRequestedPath(second);
 
             string missingDocument = InspectableCatalog.GetMissingDocumentError(
                 booth, first, second);
@@ -724,7 +775,7 @@ namespace PapersPleaseIntegration.Patches
             string canonicalSecond = InspectableCatalog.ResolvePath(booth, second);
             if (canonicalFirst == null || canonicalSecond == null)
                 return ExecutionResult.Failure(
-                    "Choose two inspectable names from the list, for example [Passport/ExpirationDate] and [Booth/Clock].");
+                    "Enter two existing native inspectable paths, for example first=Booth/Clock and second=Passport/ExpirationDate.");
             if (string.Equals(canonicalFirst, canonicalSecond, StringComparison.OrdinalIgnoreCase))
                 return ExecutionResult.Failure("Choose two different inspectable names.");
             if (!InspectionModeManager.CanStartComparison(booth))
@@ -804,7 +855,7 @@ namespace PapersPleaseIntegration.Patches
                 registeredRulesPointer = rulesPointer;
                 registeredTravelerPointer = traveler?.Pointer ?? IntPtr.Zero;
                 registeredSignature = signature;
-                Plugin.Log.LogInfo("Registered player actions 'check rules' and 'Check discrepancy'.");
+                Plugin.Log.LogInfo("Registered player actions 'check_rules' and 'check_discrepancy'.");
             }
             catch (Exception ex)
             {
@@ -823,7 +874,8 @@ namespace PapersPleaseIntegration.Patches
         private static string GetRegistrationBlockReason(
             Game::play.day.booth.Booth booth)
         {
-            if (ActionSuspension.IsSuspended)
+            if (ActionSuspension.IsSuspended &&
+                !InspectionModeManager.IsAutomaticComparisonActive)
                 return "action suspension";
             if (booth?.day == null)
                 return "day is unavailable";
@@ -850,7 +902,7 @@ namespace PapersPleaseIntegration.Patches
                 NeuroActionHandler.UnregisterActions(registeredActions);
             if (hadActions && !string.IsNullOrWhiteSpace(reason))
                 Plugin.Log.LogInfo(
-                    $"Unregistered player actions 'check rules' and 'Check discrepancy': {reason}.");
+                    $"Unregistered player actions 'check_rules' and 'check_discrepancy': {reason}.");
             registeredActions.Clear();
             registeredDayId = -1;
             registeredBoothPointer = IntPtr.Zero;
@@ -888,9 +940,14 @@ namespace PapersPleaseIntegration.Patches
             return Env;
         }
 
+        internal static bool IsModActionBusy =>
+            DocumentActionManager.IsDragInProgress || DocumentActionManager.IsInspectionBusy ||
+            StampActionManager.IsBusy || GiveBackActionManager.IsBusy ||
+            EzicDecoderActionManager.IsBusy;
+
         internal static bool Step(ref Game::app.ent.Input realInput)
         {
-            if (!Active)
+            if (!Active || IsModActionBusy)
                 return false;
 
             if (Input == null)

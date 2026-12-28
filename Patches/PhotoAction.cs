@@ -21,7 +21,7 @@ namespace PapersPleaseIntegration.Patches
             this.paper = paper;
         }
 
-        public override string Name => "Check other side of the photo";
+        public override string Name => ActionNames.Normalize("Check other side of the photo");
         protected override string Description => "Turn the photo to its other side.";
         protected override JsonSchema Schema => null;
 

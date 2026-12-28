@@ -50,15 +50,15 @@ namespace PapersPleaseIntegration.Patches
                 switch (kind)
                 {
                     case TimeBombActionKind.Inspect:
-                        return "Inspect bomb";
+                        return ActionNames.Normalize("Inspect bomb");
                     case TimeBombActionKind.Screw:
-                        return "Unscrew " + TimeBombActionManager.Ordinal(index) + " screw";
+                        return ActionNames.Normalize("Unscrew " + TimeBombActionManager.Ordinal(index) + " screw");
                     case TimeBombActionKind.Wire:
-                        return "Cut " + TimeBombActionManager.Ordinal(index) + " wire";
+                        return ActionNames.Normalize("Cut " + TimeBombActionManager.Ordinal(index) + " wire");
                     case TimeBombActionKind.Give:
-                        return "give bomb to Calensk";
+                        return ActionNames.Normalize("give bomb to Calensk");
                     default:
-                        return "Time bomb action";
+                        return ActionNames.Normalize("Time bomb action");
                 }
             }
         }

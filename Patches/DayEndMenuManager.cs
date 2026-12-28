@@ -26,7 +26,7 @@ namespace PapersPleaseIntegration.Patches
             name = actionName;
         }
 
-        public override string Name => name;
+        public override string Name => ActionNames.Normalize(name);
         protected override string Description =>
             $"{name}: {DayEndMenuManager.ExpenseCostText(line)} to maintain.";
         protected override JsonSchema Schema => null;
@@ -44,7 +44,7 @@ namespace PapersPleaseIntegration.Patches
 
     internal sealed class DayEndSleepAction : NeuroAction
     {
-        public override string Name => "SLEEP (end the day)";
+        public override string Name => ActionNames.Normalize("SLEEP (end the day)");
         protected override string Description => "End the day and continue to the next day.";
         protected override JsonSchema Schema => null;
 
@@ -214,13 +214,13 @@ namespace PapersPleaseIntegration.Patches
                 }
 
                 currentWindow = ActionWindow.Create(windowHost);
-                var actionNames = new HashSet<string> { "SLEEP (end the day)" };
+                var actionNames = new HashSet<string> { ActionNames.Normalize("SLEEP (end the day)") };
                 foreach (var line in GetToggleLines(activeBudget))
                 {
                     string baseName = ExpenseActionName(line);
                     string actionName = baseName;
                     int suffix = 2;
-                    while (!actionNames.Add(actionName))
+                    while (!actionNames.Add(ActionNames.Normalize(actionName)))
                         actionName = $"{baseName} ({suffix++})";
                     currentWindow.AddAction(new DayEndExpenseAction(line, actionName));
                 }

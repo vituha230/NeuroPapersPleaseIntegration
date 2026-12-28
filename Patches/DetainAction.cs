@@ -18,7 +18,7 @@ namespace PapersPleaseIntegration.Patches
             this.booth = booth;
         }
 
-        public override string Name => "Detain";
+        public override string Name => ActionNames.Normalize("Detain");
         protected override string Description => "Use the native Detain button.";
         protected override JsonSchema Schema => null;
 

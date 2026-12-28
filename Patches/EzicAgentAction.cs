@@ -21,7 +21,7 @@ namespace PapersPleaseIntegration.Patches
             this.booth = booth;
         }
 
-        public override string Name => "Give coded documents back";
+        public override string Name => ActionNames.Normalize("Give coded documents back");
         protected override string Description =>
             "Return the Ezic Grid and Ezic Key to the Ezic Agent.";
         protected override JsonSchema Schema => null;

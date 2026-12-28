@@ -21,7 +21,7 @@ namespace PapersPleaseIntegration.Patches
             this.booth = booth;
         }
 
-        public override string Name => "Align Ezic Grid with Ezic Key";
+        public override string Name => ActionNames.Normalize("Align Ezic Grid with Ezic Key");
         protected override string Description => "Align the Ezic Code Grid with the Ezic Code Key.";
         protected override JsonSchema Schema => null;
 

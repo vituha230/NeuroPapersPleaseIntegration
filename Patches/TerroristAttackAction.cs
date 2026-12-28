@@ -41,13 +41,13 @@ namespace PapersPleaseIntegration.Patches
                 switch (kind)
                 {
                     case TerroristAttackActionKind.OpenLocker:
-                        return "open tranquilizer gun locker";
+                        return ActionNames.Normalize("open tranquilizer gun locker");
                     case TerroristAttackActionKind.GrabGun:
-                        return "grab the gun";
+                        return ActionNames.Normalize("grab the gun");
                     case TerroristAttackActionKind.Shoot:
-                        return "shoot the terrorist";
+                        return ActionNames.Normalize("shoot the terrorist");
                     default:
-                        return "terrorist attack action";
+                        return ActionNames.Normalize("terrorist attack action");
                 }
             }
         }

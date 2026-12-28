@@ -113,7 +113,11 @@ namespace PapersPleaseIntegration.Patches
             ClockActionManager.Suspend();
             SpeechLogActionManager.Suspend();
             RulebookActionManager.Suspend();
-            InspectableActionManager.Suspend();
+            // Keep Check discrepancy registered so a newer request can replace
+            // the running automatic comparison. Its validation explicitly
+            // permits replacement while this suspension is active.
+            if (!InspectionModeManager.IsAutomaticComparisonActive)
+                InspectableActionManager.Suspend();
             InspectionModeManager.Suspend();
             Plugin.Log.LogInfo("Suspended normal player actions while a forced session, border event, or day-end screen is active.");
         }

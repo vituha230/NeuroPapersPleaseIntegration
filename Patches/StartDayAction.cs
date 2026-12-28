@@ -24,7 +24,7 @@ namespace PapersPleaseIntegration.Patches
             this.nextTraveller = nextTraveller;
         }
 
-        public override string Name => nextTraveller ? "Call next traveller" : "Start day";
+        public override string Name => ActionNames.Normalize(nextTraveller ? "Call next traveller" : "Start day");
 
         protected override string Description => "Call next person to the checkpoint";
 

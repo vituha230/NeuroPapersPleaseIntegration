@@ -26,9 +26,9 @@ namespace PapersPleaseIntegration.Patches
 
         internal IntPtr PaperPointer => paper.Pointer;
 
-        public override string Name => PlaqueActionManager.IsArskickersPaper(paper)
+        public override string Name => ActionNames.Normalize(PlaqueActionManager.IsArskickersPaper(paper)
             ? "hang on wall"
-            : "hang plaque on the wall";
+            : "hang plaque on the wall");
         protected override string Description => PlaqueActionManager.IsArskickersPaper(paper)
             ? "Hang the Arskickers Team Pennant on the wall."
             : "Hang the plaque on the wall.";

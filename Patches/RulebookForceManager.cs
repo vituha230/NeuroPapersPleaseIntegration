@@ -29,7 +29,7 @@ namespace PapersPleaseIntegration.Patches
             this.link = link;
         }
 
-        public override string Name => choiceName;
+        public override string Name => ActionNames.Normalize(choiceName);
         protected override string Description => choiceName;
         protected override JsonSchema Schema => null;
 

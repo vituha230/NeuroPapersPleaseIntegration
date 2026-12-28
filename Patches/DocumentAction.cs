@@ -25,20 +25,38 @@ namespace PapersPleaseIntegration.Patches
 
         internal IntPtr PaperPointer => paper.Pointer;
 
-        public override string Name => "Inspect " + FriendlyDocumentName(paper.def?.id);
+        public override string Name => ActionNames.Normalize("Inspect " + InspectionActionName(paper));
 
-        protected override string Description => Name;
+        protected override string Description => "Inspect " + FriendlyDocumentName(paper.def?.id);
 
         protected override JsonSchema Schema => null;
 
         protected override ExecutionResult Validate(ActionJData actionData)
         {
+            if (DocumentActionManager.IsInspectionBusy || DocumentActionManager.IsDragInProgress ||
+                StampActionManager.IsBusy || GiveBackActionManager.IsBusy)
+                return ExecutionResult.Failure("Another document action is still in progress.");
             return ExecutionResult.Success("Processing...");
         }
 
         protected override void Execute()
         {
             DocumentActionManager.Start(booth, paper);
+        }
+
+        private static string InspectionActionName(Game::play.day.booth.Paper paper)
+        {
+            string id = paper?.def?.id;
+            bool specialEzicItem = EzicDecoderActionManager.IsEzicDecoderId(id) ||
+                EzicCodeKeyActionManager.IsEzicCodeKeyId(id) ||
+                EzicActionManager.IsEzicPaper(paper);
+            if (specialEzicItem)
+                return FriendlyDocumentName(id);
+
+            // Use the native inspectable root, not a friendly display label
+            // such as "Identity Supplement" or "note".
+            return !string.IsNullOrWhiteSpace(id) ? id :
+                (!string.IsNullOrWhiteSpace(paper?.idWithIndex) ? paper.idWithIndex : "document");
         }
 
         private static string FriendlyDocumentName(string id)
@@ -1130,7 +1148,8 @@ namespace PapersPleaseIntegration.Patches
                 StringComparison.OrdinalIgnoreCase);
             bool isEzic = EzicActionManager.IsEzicPaper(paper);
             if (ActionSuspension.IsSuspended || paper?.deskItem == null ||
-                EzicDecoderActionManager.IsBusy || busyPapers.Contains(paper.Pointer) || IsDragInProgress ||
+                EzicDecoderActionManager.IsBusy || IsInspectionBusy || IsDragInProgress ||
+                StampActionManager.IsBusy || GiveBackActionManager.IsBusy ||
                 (!reusable && handledPapers.Contains(paper.Pointer)) ||
                 (GiveBackActionManager.IsAwaitingNextTraveler && !isLateBrothelHelp && !isEzic))
                 return;
@@ -1161,67 +1180,76 @@ namespace PapersPleaseIntegration.Patches
         private static IEnumerator DragAndSend(Game::play.day.booth.Booth booth,
             Game::play.day.booth.Paper paper)
         {
-            var item = paper.deskItem;
-            var target = FindInspectionTarget(booth, paper);
-            if (target != null &&
-                (string.Equals(paper?.def?.id, "Passport", StringComparison.OrdinalIgnoreCase) ||
-                 string.Equals(paper?.def?.id, "Pezpert", StringComparison.OrdinalIgnoreCase)))
+            IEnumerator dragRoutine = null;
+            try
             {
-                // The latest completed manual Passport drag in BepInEx ended
-                // with itemCenter=(392,198). DragWithNativeReact grabs at the
-                // item center, so use that item-centered endpoint for both
-                // documents. Do not use the manual drag's pointer/dragCurStagePos.
-                // Keep this Inspect-only; Check rulebook retains its own target.
-                target = new Game::app.vis.PointData(392, 198);
-                Plugin.Log.LogInfo(
-                    $"Inspect {paper.def?.id}: using latest observed Passport target {target.x},{target.y}.");
-            }
-            if (item == null || target == null)
-            {
-                Plugin.Log.LogWarning($"Inspect {paper.def?.id}: inspection target or desk item is unavailable.");
-                busyPapers.Remove(paper.Pointer);
-                yield break;
-            }
-
-            var start = item.autoUnclippedCenter();
-            Plugin.Log.LogInfo($"Inspect {paper.def?.id}: dragging from {start?.x},{start?.y} to {target.x},{target.y}.");
-            var dragRoutine = DragWithNativeReact(item, start, target);
-            while (true)
-            {
-                object current;
-                bool moved;
-                try
+                var item = paper.deskItem;
+                var target = FindInspectionTarget(booth, paper);
+                if (target != null &&
+                    (string.Equals(paper?.def?.id, "Passport", StringComparison.OrdinalIgnoreCase) ||
+                     string.Equals(paper?.def?.id, "Pezpert", StringComparison.OrdinalIgnoreCase)))
                 {
-                    moved = dragRoutine.MoveNext();
-                    current = moved ? dragRoutine.Current : null;
+                    // The latest completed manual Passport drag in BepInEx ended
+                    // with itemCenter=(392,198). DragWithNativeReact grabs at the
+                    // item center, so use that item-centered endpoint for both
+                    // documents. Do not use the manual drag's pointer/dragCurStagePos.
+                    // Keep this Inspect-only; Check rulebook retains its own target.
+                    target = new Game::app.vis.PointData(392, 198);
+                    Plugin.Log.LogInfo(
+                        $"Inspect {paper.def?.id}: using latest observed Passport target {target.x},{target.y}.");
                 }
-                catch (Exception ex)
+                if (item == null || target == null)
                 {
-                    Plugin.Log.LogWarning($"Inspect {paper.def?.id}: animated drag failed: {ex.Message}");
-                    nativeDragSucceeded = false;
-                    break;
+                    Plugin.Log.LogWarning($"Inspect {paper.def?.id}: inspection target or desk item is unavailable.");
+                    yield break;
                 }
-                if (!moved)
-                    break;
-                yield return current;
+
+                var start = item.autoUnclippedCenter();
+                Plugin.Log.LogInfo($"Inspect {paper.def?.id}: dragging from {start?.x},{start?.y} to {target.x},{target.y}.");
+                dragRoutine = DragWithNativeReact(item, start, target);
+                while (true)
+                {
+                    object current;
+                    bool moved;
+                    try
+                    {
+                        moved = dragRoutine.MoveNext();
+                        current = moved ? dragRoutine.Current : null;
+                    }
+                    catch (Exception ex)
+                    {
+                        Plugin.Log.LogWarning($"Inspect {paper.def?.id}: animated drag failed: {ex.Message}");
+                        nativeDragSucceeded = false;
+                        break;
+                    }
+                    if (!moved)
+                        break;
+                    yield return current;
+                }
+                if (!nativeDragSucceeded)
+                {
+                    Plugin.Log.LogWarning($"Inspect {paper.def?.id}: native drag did not complete.");
+                    yield break;
+                }
+
+                Plugin.Log.LogInfo($"Inspect {paper.def?.id}: released at {item.dragCurStagePos?.x},{item.dragCurStagePos?.y}; placement={item.placement}; world={item.worldPos()?.x},{item.worldPos()?.y}; inspectVisible={booth.inspectUi?.visible}.");
+                yield return new WaitForSecondsRealtime(0.5f);
+
+                NeuroContext.Document(booth, paper);
+                Plugin.Log.LogInfo($"Inspect {paper.def?.id}: drag finished and document context sent.");
             }
-            if (!nativeDragSucceeded)
+            finally
             {
-                Plugin.Log.LogWarning($"Inspect {paper.def?.id}: native drag did not complete.");
+                // Always release the native drag and clear the per-paper busy
+                // marker, including exceptions and coroutine cancellation.
+                (dragRoutine as IDisposable)?.Dispose();
                 busyPapers.Remove(paper.Pointer);
-                yield break;
             }
-
-            Plugin.Log.LogInfo($"Inspect {paper.def?.id}: released at {item.dragCurStagePos?.x},{item.dragCurStagePos?.y}; placement={item.placement}; world={item.worldPos()?.x},{item.worldPos()?.y}; inspectVisible={booth.inspectUi?.visible}.");
-            yield return new WaitForSecondsRealtime(0.5f);
-
-            NeuroContext.Document(booth, paper);
-            busyPapers.Remove(paper.Pointer);
-            Plugin.Log.LogInfo($"Inspect {paper.def?.id}: drag finished and document context sent.");
         }
 
         internal static bool nativeDragSucceeded;
         internal static bool IsDragInProgress => activeDragItem != null;
+        internal static bool IsInspectionBusy => busyPapers.Count > 0;
         private static Game::play.day.booth.DeskItem activeDragItem;
 
         [HarmonyPatch(typeof(Game::play.day.booth.DeskItem), "react")]
@@ -1244,6 +1272,12 @@ namespace PapersPleaseIntegration.Patches
             nativeDragSucceeded = false;
             if (item == null || start == null || target == null)
                 yield break;
+            if (item.dragging || activeDragItem != null)
+            {
+                Plugin.Log.LogWarning(
+                    $"Native drag rejected for {item.id}: another drag is already active; itemDragging={item.dragging}.");
+                yield break;
+            }
 
             var dragStart = start;
             var originalDragStart = start;
@@ -1368,7 +1402,8 @@ namespace PapersPleaseIntegration.Patches
                         Plugin.Log.LogWarning($"Native drag cleanup failed: {ex.Message}");
                     }
                 }
-                activeDragItem = null;
+                if (activeDragItem != null && activeDragItem.Pointer == item.Pointer)
+                    activeDragItem = null;
             }
         }
 

@@ -23,7 +23,7 @@ namespace PapersPleaseIntegration.Patches
             this.rulebook = rulebook;
         }
 
-        public override string Name => "Check rulebook";
+        public override string Name => ActionNames.Normalize("Check rulebook");
         protected override string Description => "Drag the rulebook to the inspection area";
         protected override JsonSchema Schema => null;
 

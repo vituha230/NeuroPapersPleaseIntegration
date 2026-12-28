@@ -19,7 +19,7 @@ namespace PapersPleaseIntegration.Patches
             this.booth = booth;
         }
 
-        public override string Name => "Search";
+        public override string Name => ActionNames.Normalize("Search");
         protected override string Description => "Use the native Search button.";
         protected override JsonSchema Schema => null;
 

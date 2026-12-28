@@ -21,8 +21,8 @@ namespace PapersPleaseIntegration.Patches
             this.booth = booth;
         }
 
-        public override string Name => "Give back all documents";
-        protected override string Description => "Return all traveler documents to the traveler";
+        public override string Name => ActionNames.Normalize("Give back all documents");
+        protected override string Description => "Return all traveler documents to the traveler, so they can leave";
         protected override JsonSchema Schema => null;
 
         protected override ExecutionResult Validate(ActionJData actionData)
@@ -434,7 +434,8 @@ namespace PapersPleaseIntegration.Patches
         {
             var documents = GetDocuments(booth);
             if (ActionSuspension.IsSuspended || busy || booth?.travelerEnt == null ||
-                EzicDecoderActionManager.IsBusy || awaitingNextTraveler)
+                EzicDecoderActionManager.IsBusy || DocumentActionManager.IsDragInProgress ||
+                DocumentActionManager.IsInspectionBusy || StampActionManager.IsBusy || awaitingNextTraveler)
                 return;
 
             bool canGiveBack = CanGiveBack(booth, documents);

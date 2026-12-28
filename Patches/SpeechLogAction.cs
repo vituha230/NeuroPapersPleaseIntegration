@@ -24,7 +24,7 @@ namespace PapersPleaseIntegration.Patches
             this.transcript = transcript;
         }
 
-        public override string Name => "Inspect Speech Log";
+        public override string Name => ActionNames.Normalize("Inspect Transcript");
         protected override string Description => "Drag the audio transcript to the inspection area";
         protected override JsonSchema Schema => null;
 

@@ -32,24 +32,37 @@ namespace PapersPleaseIntegration.Patches
             this.paper = paper;
             this.reason = reason;
             Approved = approved;
-            actionName = BuildActionName(booth, paper, approved, reason);
+            actionName = ActionNames.Normalize(BuildActionName(booth, paper, approved, reason));
         }
 
         public bool Approved { get; }
         internal bool IsReason => reason;
         internal IntPtr PaperPointer => paper.Pointer;
         public override string Name => actionName;
-        protected override string Description => reason
-            ? "Stamp the visa document with a reason for denial"
-            : Approved
-                ? "Stamp the visa document as approved"
-                : "Stamp the visa document as denied";
+        protected override string Description
+        {
+            get
+            {
+                if (reason)
+                    return "Stamp the visa document with a reason for denial";
+                if (Approved)
+                    return "Stamp the visa document as approved";
+
+                string description = "Stamp the visa document as denied";
+                if (booth?.day != null && booth.day.id >= 18)
+                    description += ". Current day rules require you to stamp reason for denial if entry is denied";
+                return description;
+            }
+        }
         protected override JsonSchema Schema => null;
 
         protected override ExecutionResult Validate(ActionJData actionData)
         {
             if (reason && !StampActionManager.CanUseReasonStamp(booth, paper))
-                return ExecutionResult.Failure("The reason for denial stamp is not currently available.");
+                return ExecutionResult.Failure("Cannot give reason for denial yet. Need to match discrepancies first");
+            if (DocumentActionManager.IsDragInProgress || DocumentActionManager.IsInspectionBusy ||
+                GiveBackActionManager.IsBusy)
+                return ExecutionResult.Failure("Another document action is still in progress.");
             return ExecutionResult.Success("Processing...");
         }
 
@@ -120,6 +133,7 @@ namespace PapersPleaseIntegration.Patches
         private static IntPtr activeTravelerPointer;
         private static int activeDayId = -1;
         private static string registeredVisaSignature;
+        internal static bool IsBusy => activeStampProcess != null;
 
         [HarmonyPatch(typeof(Game::play.day.booth.Booth), "update")]
         [HarmonyPostfix]
@@ -191,7 +205,7 @@ namespace PapersPleaseIntegration.Patches
             {
                 RegisterAction(booth, paper, true);
                 RegisterAction(booth, paper, false);
-                if (CanUseReasonStamp(booth, paper))
+                if (CanOfferReasonStamp(booth, paper))
                     RegisterAction(booth, paper, false, true);
                 else
                     UnregisterReasonAction(paper.Pointer);
@@ -201,7 +215,7 @@ namespace PapersPleaseIntegration.Patches
         private static void RegisterAction(Game::play.day.booth.Booth booth,
             Game::play.day.booth.Paper paper, bool approved, bool reason = false)
         {
-            if (!IsVisaDocument(paper) || (reason && !CanUseReasonStamp(booth, paper)))
+            if (!IsVisaDocument(paper) || (reason && !CanOfferReasonStamp(booth, paper)))
                 return;
 
             string key = Key(paper, approved, reason);
@@ -220,7 +234,8 @@ namespace PapersPleaseIntegration.Patches
             Game::play.day.booth.Paper paper, bool approved, bool reason = false)
         {
             if (!IsVisaDocument(paper) || ActionSuspension.IsSuspended || paper?.deskItem == null ||
-                GiveBackActionManager.IsAwaitingNextTraveler ||
+                GiveBackActionManager.IsAwaitingNextTraveler || GiveBackActionManager.IsBusy ||
+                DocumentActionManager.IsDragInProgress || DocumentActionManager.IsInspectionBusy ||
                 (reason && !CanUseReasonStamp(booth, paper)))
                 return;
 
@@ -494,6 +509,19 @@ namespace PapersPleaseIntegration.Patches
                 if (!success && activeStampProcess == process)
                     Plugin.Log.LogInfo($"Stamp action finished without a recorded approval for {paper.def?.id}.");
             }
+        }
+
+        internal static bool CanOfferReasonStamp(Game::play.day.booth.Booth booth,
+            Game::play.day.booth.Paper paper)
+        {
+            if (booth?.day == null || booth.day.id < 18 || !IsVisaDocument(paper))
+                return false;
+
+            // The action remains registered while the native reason control is
+            // disabled. Validation then explains what the player must do first.
+            return booth.engine?.env?.traveler != null ||
+                booth.get_boothEnv()?.traveler != null ||
+                paper.boothEnv?.traveler != null || booth.travelerEnt != null;
         }
 
         internal static bool CanUseReasonStamp(Game::play.day.booth.Booth booth,

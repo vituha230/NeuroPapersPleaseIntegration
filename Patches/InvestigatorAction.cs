@@ -37,14 +37,14 @@ namespace PapersPleaseIntegration.Patches
         internal IntPtr PaperPointer => paper.Pointer;
         internal InvestigatorItemKind Kind => kind;
 
-        public override string Name => kind switch
+        public override string Name => ActionNames.Normalize(kind switch
         {
             InvestigatorItemKind.Badge => "Give back Badge",
             InvestigatorItemKind.Note => "Give back Note with Ezic Symbol",
             InvestigatorItemKind.EzicKey => "Give Ezic Key to the Investigator",
             InvestigatorItemKind.EzicGrid => "Give Ezic Grid to the investigator",
             _ => "Give item to the Investigator"
-        };
+        });
 
         protected override string Description =>
             $"Return the {InvestigatorActionManager.FriendlyName(kind)} to the Investigator.";

@@ -21,7 +21,7 @@ namespace PapersPleaseIntegration.Patches
             this.booth = booth;
         }
 
-        public override string Name => "give business card to traveller";
+        public override string Name => ActionNames.Normalize("give business card to traveller");
         protected override string Description => "Return one business card to the current traveller.";
         protected override JsonSchema Schema => null;
 

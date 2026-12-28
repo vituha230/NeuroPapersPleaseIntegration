@@ -37,7 +37,7 @@ namespace PapersPleaseIntegration.Patches
             this.item = item;
         }
 
-        public override string Name => item.Name;
+        public override string Name => ActionNames.Normalize(item.Name);
         protected override string Description => "Compare " + item.Name;
         protected override JsonSchema Schema => null;
 
@@ -56,7 +56,7 @@ namespace PapersPleaseIntegration.Patches
 
     internal sealed class InspectionCancelAction : NeuroAction
     {
-        public override string Name => "Cancel";
+        public override string Name => ActionNames.Normalize("Cancel");
         protected override string Description => "Exit inspection mode without comparing.";
         protected override JsonSchema Schema => null;
 
@@ -82,7 +82,7 @@ namespace PapersPleaseIntegration.Patches
             this.decision = decision;
         }
 
-        public override string Name => decision;
+        public override string Name => ActionNames.Normalize(decision);
         protected override string Description => decision == "Interrogate"
             ? "Ask the traveller for an explanation."
             : "Exit inspection mode without interrogating.";
@@ -122,7 +122,7 @@ namespace PapersPleaseIntegration.Patches
             this.booth = booth;
         }
 
-        public override string Name => "Inspection mode";
+        public override string Name => ActionNames.Normalize("Inspection mode");
         protected override string Description =>
             "Enter inspection mode... to compare two pieces of information.";
         protected override JsonSchema Schema => null;
@@ -299,10 +299,14 @@ namespace PapersPleaseIntegration.Patches
 
         internal static bool CanStartComparison(Game::play.day.booth.Booth booth)
         {
-            if (startBusy || ActionSuspension.IsSuspended ||
+            bool replacingAutomatic = automaticComparison && sessionActive;
+            if (startBusy || (!replacingAutomatic && ActionSuspension.IsSuspended) ||
                 booth?.day == null ||
                 StartDayActionManager.CanRegisterDayActions(booth.day.id) == false ||
                 GiveBackActionManager.IsAwaitingNextTraveler ||
+                DocumentActionManager.IsDragInProgress || DocumentActionManager.IsInspectionBusy ||
+                StampActionManager.IsBusy || GiveBackActionManager.IsBusy ||
+                EzicDecoderActionManager.IsBusy ||
                 WebsocketConnection.Instance == null)
                 return false;
 
@@ -372,6 +376,7 @@ namespace PapersPleaseIntegration.Patches
                 EnsureCoroutineHost();
                 MainThreadUtil.Instance.StartCoroutine(
                     AutomaticComparisonRoutine(generation));
+                ActionSuspension.Suspend();
                 return;
             }
             if (automaticComparison)
@@ -407,12 +412,14 @@ namespace PapersPleaseIntegration.Patches
                     automaticRoutineRunning = true;
                     MainThreadUtil.Instance.StartCoroutine(
                         AutomaticComparisonRoutine(generation));
+                    ActionSuspension.Suspend();
                     return;
                 }
 
                 if (booth.inspectUi?.get_open() == true)
                 {
                     Begin(booth);
+                    ActionSuspension.Suspend();
                     return;
                 }
                 // Unlike the old Inspection mode action, the automatic
@@ -456,6 +463,9 @@ namespace PapersPleaseIntegration.Patches
                 EnsureCoroutineHost();
                 MainThreadUtil.Instance.StartCoroutine(
                     AutomaticComparisonRoutine(generation));
+                // The native planner owns input until it finishes. Suspend
+                // ordinary actions so they cannot start competing drags.
+                ActionSuspension.Suspend();
                 Plugin.Log.LogInfo(
                     $"Automatic comparison started before opening inspection: {automaticFirstPath} vs {automaticSecondPath}.");
             }
@@ -1396,6 +1406,10 @@ namespace PapersPleaseIntegration.Patches
                     $"Check discrepancy native step {step} ({planner}): p0={drag.p0?.x},{drag.p0?.y}; " +
                     $"p1={drag.p1?.x},{drag.p1?.y}; movement={drag.get_hasMovement()}; " +
                     $"firstVisible={firstVisible}; secondVisible={secondVisible}; uiOpen={activeUi?.get_open()}.");
+                while (IsCurrent(generation) && InspectionNativeBridge.IsModActionBusy)
+                    yield return null;
+                if (!IsCurrent(generation))
+                    yield break;
                 InspectionNativeBridge.Input.run(drag.toInputAction(0, null));
                 yield return null;
 
