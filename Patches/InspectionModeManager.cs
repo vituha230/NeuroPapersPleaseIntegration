@@ -1084,9 +1084,11 @@ namespace PapersPleaseIntegration.Patches
 
             if (comparison.Discrepancy)
             {
-                // A discrepancy leaves the native comparison and its
-                // INTERROGATE button open, and asks what the player wants to do.
-                CreateDecisionForce(comparison.Text);
+                // Discrepancy detection now interrogates automatically instead
+                // of asking the player to choose Interrogate or Do nothing.
+                // Legacy forced-message path retained for possible future use:
+                // CreateDecisionForce(comparison.Text);
+                AutoInterrogateAfterDiscrepancy();
                 yield break;
             }
 
@@ -1154,6 +1156,9 @@ namespace PapersPleaseIntegration.Patches
             }
         }
 
+        // Legacy forced discrepancy decision system. Automatic interrogation
+        // now bypasses this method; keep it and InspectionDecisionAction intact
+        // so the old forced-message system can be restored later if needed.
         private static void CreateDecisionForce(string result)
         {
             if (!sessionActive || activeUi == null || decisionActive)
@@ -1228,11 +1233,8 @@ namespace PapersPleaseIntegration.Patches
             return decision == "Do nothing" || decision == "Interrogate";
         }
 
-        internal static void Decide(string decision)
+        private static int BeginChoiceProcessing()
         {
-            if (!CanDecide(decision))
-                return;
-
             decisionBusy = true;
             choiceBusy = true;
 
@@ -1242,8 +1244,30 @@ namespace PapersPleaseIntegration.Patches
             // set before starting either completion routine.
             EndCurrentWindow();
             ActionSuspension.FinalizeForcedChoice();
+            return ++choiceGeneration;
+        }
 
-            int generation = ++choiceGeneration;
+        private static void AutoInterrogateAfterDiscrepancy()
+        {
+            if (!sessionActive || activeUi == null || decisionActive || decisionBusy)
+                return;
+
+            // Do not create an ActionWindow or send a forced Neuro message.
+            // Reuse the native-button wait, action/poke suspension, and native
+            // UI cleanup used by the legacy Interrogate action.
+            int generation = BeginChoiceProcessing();
+            EnsureCoroutineHost();
+            MainThreadUtil.Instance.StartCoroutine(InterrogateAfterChoice(generation));
+            Plugin.Log.LogInfo(
+                "Discrepancy detected; automatically chose Interrogate without a forced decision message.");
+        }
+
+        internal static void Decide(string decision)
+        {
+            if (!CanDecide(decision))
+                return;
+
+            int generation = BeginChoiceProcessing();
             EnsureCoroutineHost();
             if (decision == "Do nothing")
                 MainThreadUtil.Instance.StartCoroutine(DoNothingAfterChoice(generation));
@@ -1581,9 +1605,11 @@ namespace PapersPleaseIntegration.Patches
 
             if (comparison.Discrepancy)
             {
-                // Automatic checks must offer the same decision as manual
-                // inspection instead of silently closing a discrepancy.
-                CreateDecisionForce(comparison.Text);
+                // Automatic checks now use the same automatic interrogation as
+                // manual inspection rather than opening a decision force.
+                // Legacy forced-message path retained for possible future use:
+                // CreateDecisionForce(comparison.Text);
+                AutoInterrogateAfterDiscrepancy();
                 yield break;
             }
 
