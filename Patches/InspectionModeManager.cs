@@ -666,6 +666,9 @@ namespace PapersPleaseIntegration.Patches
                 string.Equals(factPath, "BrothelHelp/NoteHelp", StringComparison.OrdinalIgnoreCase))
                 return "Note/NoteHelp";
 
+            if (EzicDecoderActionManager.IsEzicDecoderId(area))
+                return "Ezic Decoder";
+
             string investigatorName = InvestigatorActionManager.FriendlyItemName(area);
             if (!string.IsNullOrWhiteSpace(investigatorName))
                 return investigatorName;

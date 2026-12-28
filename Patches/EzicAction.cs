@@ -141,7 +141,8 @@ namespace PapersPleaseIntegration.Patches
 
         internal static bool IsEzicId(string id)
         {
-            return IsEzicCardId(id) || IsEzicNoteId(id) || IsEzicGridId(id);
+            return IsEzicCardId(id) || IsEzicNoteId(id) || IsEzicGridId(id) ||
+                EzicDecoderActionManager.IsEzicDecoderId(id);
         }
 
         internal static bool IsEzicPaper(Game::play.day.booth.Paper paper)
@@ -308,6 +309,9 @@ namespace PapersPleaseIntegration.Patches
             IntPtr currentTravelerPointer = GetTravelerPointer(booth);
             foreach (var paper in papers)
             {
+                if (EzicDecoderActionManager.IsEzicDecoderPaper(paper))
+                    continue;
+
                 EzicItemKind kind = GetKind(paper);
                 bool giveOnly = IsSpyDocsPaper(paper);
                 if (giveOnly)
@@ -331,13 +335,18 @@ namespace PapersPleaseIntegration.Patches
                     continue;
                 }
 
-                if (paper.deskItem != null && !giveOnly)
-                {
-                    if (!inspectActions.Exists(action => action.PaperPointer == paper.Pointer))
-                        RegisterInspect(booth, paper);
+                if (paper.deskItem != null && !giveOnly &&
+                    !inspectActions.Exists(action => action.PaperPointer == paper.Pointer))
+                    RegisterInspect(booth, paper);
 
-                    if (kind != EzicItemKind.Grid)
+                if (kind != EzicItemKind.Grid)
+                {
+                    // Cards and notes get the same right-working-area registration
+                    // gate. CanTurn also rechecks the item when the player moves it.
+                    if (paper.deskItem != null && !giveOnly && CanTurn(booth, paper))
                         EnsureTurnAction(booth, paper, kind);
+                    else
+                        UnregisterPaperActions(turnActions, paper.Pointer);
                 }
 
                 if (kind == EzicItemKind.Grid)
@@ -352,9 +361,17 @@ namespace PapersPleaseIntegration.Patches
                     // registered while the paper remains on the counter.
                     UnregisterPaperActions(giveActions, paper.Pointer);
                 }
-                else if (paper.deskItem != null)
+                else if (paper.deskItem != null &&
+                    (kind != EzicItemKind.Note || IsEzicNoteBackSide(paper)))
                 {
+                    // The note starts closed. Its contents are revealed by
+                    // the native custom-open turn, so do not offer the handoff
+                    // until that side is actually visible.
                     EnsureGiveAction(booth, paper, kind);
+                }
+                else if (kind == EzicItemKind.Note)
+                {
+                    UnregisterPaperActions(giveActions, paper.Pointer);
                 }
             }
 
@@ -436,7 +453,8 @@ namespace PapersPleaseIntegration.Patches
             Game::play.day.booth.Paper paper)
         {
             if (booth?.day == null || paper == null || busy ||
-                ActionSuspension.IsSuspended || !IsCounterReady(paper) ||
+                EzicDecoderActionManager.IsBusy || ActionSuspension.IsSuspended ||
+                !IsCounterReady(paper) ||
                 (IsEzicGridPaper(paper) &&
                  EzicAgentActionManager.ShouldSuppressGridActions(booth, paper)))
                 return false;
@@ -449,8 +467,14 @@ namespace PapersPleaseIntegration.Patches
                     GiveBackActionManager.IsBusy)
                     return false;
 
+                var turnButton = GetTurnButton(paper);
+                if (turnButton == null ||
+                    ((IsEzicCardPaper(paper) || IsEzicNotePaper(paper)) &&
+                     !turnButton.visible))
+                    return false;
+
                 return DocumentActionManager.IsPaperInInspectionZone(booth, paper) &&
-                    HasOtherSide(paper) && GetTurnButton(paper) != null;
+                    HasOtherSide(paper);
             }
             catch (Exception ex)
             {
@@ -463,8 +487,10 @@ namespace PapersPleaseIntegration.Patches
             Game::play.day.booth.Paper paper)
         {
             if (booth?.day == null || paper == null || busy ||
-                ActionSuspension.IsSuspended || GiveBackActionManager.IsAwaitingNextTraveler ||
+                EzicDecoderActionManager.IsBusy || ActionSuspension.IsSuspended ||
+                GiveBackActionManager.IsAwaitingNextTraveler ||
                 booth.travelerEnt == null || !IsCounterReady(paper) ||
+                (IsEzicNotePaper(paper) && !IsEzicNoteBackSide(paper)) ||
                 (IsEzicGridPaper(paper) &&
                  EzicAgentActionManager.ShouldSuppressGridActions(booth, paper)))
                 return false;
@@ -962,7 +988,8 @@ namespace PapersPleaseIntegration.Patches
 
             foreach (var paper in FindEzicPapers(booth))
             {
-                if (IsSpyDocsPaper(paper))
+                if (IsSpyDocsPaper(paper) ||
+                    EzicDecoderActionManager.IsEzicDecoderPaper(paper))
                     continue;
                 try
                 {
@@ -1001,8 +1028,9 @@ namespace PapersPleaseIntegration.Patches
                         DocumentActionManager.WasPresentAtDayStart(booth, paper);
                     bool codeKeyReturnOwned = IsEzicGridPaper(paper) &&
                         EzicCodeKeyActionManager.HasCodeKey(booth);
-                    return !IsSpyDocsPaper(paper) && !permanentDayStartGrid &&
-                        !codeKeyReturnOwned && paper?.deskItem != null &&
+                    return !IsSpyDocsPaper(paper) &&
+                        !EzicDecoderActionManager.IsEzicDecoderPaper(paper) &&
+                        !permanentDayStartGrid && !codeKeyReturnOwned && paper?.deskItem != null &&
                         DocumentActionManager.IsPaperInInspectionZone(booth, paper);
                 }
                 catch (Exception)

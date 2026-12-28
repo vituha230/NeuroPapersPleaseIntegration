@@ -17,41 +17,58 @@ namespace PapersPleaseIntegration.Patches
         private readonly Game::play.day.booth.Booth booth;
         private readonly Game::play.day.booth.Paper paper;
         private readonly string actionName;
+        private readonly bool reason;
 
         public StampAction(Game::play.day.booth.Booth booth,
             Game::play.day.booth.Paper paper, bool approved)
+            : this(booth, paper, approved, false)
+        {
+        }
+
+        public StampAction(Game::play.day.booth.Booth booth,
+            Game::play.day.booth.Paper paper, bool approved, bool reason)
         {
             this.booth = booth;
             this.paper = paper;
+            this.reason = reason;
             Approved = approved;
-            actionName = BuildActionName(booth, paper, approved);
+            actionName = BuildActionName(booth, paper, approved, reason);
         }
 
         public bool Approved { get; }
+        internal bool IsReason => reason;
         internal IntPtr PaperPointer => paper.Pointer;
         public override string Name => actionName;
-        protected override string Description => Approved
-            ? "Stamp the visa document as approved"
-            : "Stamp the visa document as denied";
+        protected override string Description => reason
+            ? "Stamp the visa document with a reason for denial"
+            : Approved
+                ? "Stamp the visa document as approved"
+                : "Stamp the visa document as denied";
         protected override JsonSchema Schema => null;
 
         protected override ExecutionResult Validate(ActionJData actionData)
         {
+            if (reason && !StampActionManager.CanUseReasonStamp(booth, paper))
+                return ExecutionResult.Failure("The reason for denial stamp is not currently available.");
             return ExecutionResult.Success("Processing...");
         }
 
         protected override void Execute()
         {
-            StampActionManager.Start(booth, paper, Approved);
+            StampActionManager.Start(booth, paper, Approved, reason);
         }
 
         private static string BuildActionName(Game::play.day.booth.Booth booth,
-            Game::play.day.booth.Paper paper, bool approved)
+            Game::play.day.booth.Paper paper, bool approved, bool reason)
         {
             string friendlyName = FriendlyDocumentName(paper.def?.id);
             if ((StampActionManager.IsPezpert(paper) || StampActionManager.IsVisaSlip(paper)) &&
                 HasOtherVisaDocument(booth, paper))
                 friendlyName = "visa (" + (paper.idWithIndex ?? paper.def?.id ?? "Pezpert") + ")";
+            if (reason)
+                return "Reason for denial" +
+                    (string.Equals(friendlyName, "visa", StringComparison.Ordinal)
+                        ? string.Empty : " " + friendlyName);
             return (approved ? "Approve " : "Deny ") + friendlyName;
         }
 
@@ -174,34 +191,40 @@ namespace PapersPleaseIntegration.Patches
             {
                 RegisterAction(booth, paper, true);
                 RegisterAction(booth, paper, false);
+                if (CanUseReasonStamp(booth, paper))
+                    RegisterAction(booth, paper, false, true);
+                else
+                    UnregisterReasonAction(paper.Pointer);
             }
         }
 
         private static void RegisterAction(Game::play.day.booth.Booth booth,
-            Game::play.day.booth.Paper paper, bool approved)
+            Game::play.day.booth.Paper paper, bool approved, bool reason = false)
         {
-            if (!IsVisaDocument(paper))
+            if (!IsVisaDocument(paper) || (reason && !CanUseReasonStamp(booth, paper)))
                 return;
 
-            string key = Key(paper, approved);
+            string key = Key(paper, approved, reason);
             if (busyActions.Contains(key) ||
-                registeredActions.Exists(action => action.PaperPointer == paper.Pointer && action.Approved == approved))
+                registeredActions.Exists(action => action.PaperPointer == paper.Pointer &&
+                    action.Approved == approved && action.IsReason == reason))
                 return;
 
-            var action = new StampAction(booth, paper, approved);
+            var action = new StampAction(booth, paper, approved, reason);
             NeuroActionHandler.RegisterActions(action);
             registeredActions.Add(action);
             Plugin.Log.LogInfo($"Registered player action '{action.Name}'.");
         }
 
         public static void Start(Game::play.day.booth.Booth booth,
-            Game::play.day.booth.Paper paper, bool approved)
+            Game::play.day.booth.Paper paper, bool approved, bool reason = false)
         {
             if (!IsVisaDocument(paper) || ActionSuspension.IsSuspended || paper?.deskItem == null ||
-                GiveBackActionManager.IsAwaitingNextTraveler)
+                GiveBackActionManager.IsAwaitingNextTraveler ||
+                (reason && !CanUseReasonStamp(booth, paper)))
                 return;
 
-            string key = Key(paper, approved);
+            string key = Key(paper, approved, reason);
             StampProcess previous = activeStampProcess;
             if (previous != null)
                 Plugin.Log.LogInfo($"Superseding pending stamp action {previous.Key} with {key}.");
@@ -217,12 +240,12 @@ namespace PapersPleaseIntegration.Patches
             if (MainThreadUtil.Instance == null)
                 MainThreadUtil.Setup();
             MainThreadUtil.Instance.StartCoroutine(
-                RunStampAction(booth, paper, approved, process, previous));
+                RunStampAction(booth, paper, approved, reason, process, previous));
         }
 
         private static IEnumerator RunStampAction(Game::play.day.booth.Booth booth,
-            Game::play.day.booth.Paper paper, bool approved, StampProcess process,
-            StampProcess previous)
+            Game::play.day.booth.Paper paper, bool approved, bool reason,
+            StampProcess process, StampProcess previous)
         {
             try
             {
@@ -234,7 +257,7 @@ namespace PapersPleaseIntegration.Patches
                 if (!IsCurrent(process))
                     yield break;
 
-                var routine = StampAndSend(booth, paper, approved, process);
+                var routine = StampAndSend(booth, paper, approved, reason, process);
                 while (true)
                 {
                     object current;
@@ -280,13 +303,23 @@ namespace PapersPleaseIntegration.Patches
         }
 
         private static IEnumerator StampAndSend(Game::play.day.booth.Booth booth,
-            Game::play.day.booth.Paper paper, bool approved, StampProcess process)
+            Game::play.day.booth.Paper paper, bool approved, bool reason,
+            StampProcess process)
         {
             bool success = false;
             try
             {
                 if (!IsCurrent(process))
                     yield break;
+
+                if (reason)
+                {
+                    var reasonRoutine = ReasonStampAndSend(booth, paper, process);
+                    while (reasonRoutine.MoveNext())
+                        yield return reasonRoutine.Current;
+                    success = true;
+                    yield break;
+                }
 
                 var bar = ((Il2CppObjectBase)booth.stampBar).Cast<Game::play.day.booth.StampBar>();
                 if (bar == null)
@@ -463,6 +496,164 @@ namespace PapersPleaseIntegration.Patches
             }
         }
 
+        internal static bool CanUseReasonStamp(Game::play.day.booth.Booth booth,
+            Game::play.day.booth.Paper paper)
+        {
+            if (booth?.day == null || booth.day.id < 18 || !IsVisaDocument(paper) ||
+                paper.deskItem == null)
+                return false;
+
+            try
+            {
+                var bar = ((Il2CppObjectBase)booth.stampBar)
+                    .Cast<Game::play.day.booth.StampBar>();
+                return bar != null && bar.reasonStampEnabled &&
+                    bar.reasonStamp != null && bar.reasonDropButton != null;
+            }
+            catch (Exception)
+            {
+                return false;
+            }
+        }
+
+        private static IEnumerator ReasonStampAndSend(Game::play.day.booth.Booth booth,
+            Game::play.day.booth.Paper paper, StampProcess process)
+        {
+            var bar = ((Il2CppObjectBase)booth.stampBar)
+                .Cast<Game::play.day.booth.StampBar>();
+            if (bar == null)
+            {
+                Plugin.Log.LogWarning($"{paper.def?.id}: reason stamp bar is unavailable.");
+                yield break;
+            }
+
+            // The reason stamp shares the native stamp-bar UI with Approve
+            // and Deny. Open that UI first, then use the temporary Entry
+            // Permit destination requested for this day-18 calibration.
+            if (!bar.get_open() && !bar.autoIsAnimating())
+                bar.approveDenyBarPieces_onClickBar();
+
+            bool open = false;
+            for (int i = 0; i < 60; i++)
+            {
+                if (!IsCurrent(process))
+                    yield break;
+                if (bar.get_open() && !bar.autoIsAnimating())
+                {
+                    open = true;
+                    break;
+                }
+                yield return new WaitForSecondsRealtime(0.05f);
+            }
+            if (!IsCurrent(process) || !open)
+            {
+                Plugin.Log.LogWarning($"{paper.def?.id}: stamp bar did not finish opening for the reason stamp.");
+                yield break;
+            }
+
+            var item = paper.deskItem;
+            var start = item?.autoUnclippedCenter();
+            // Temporary day-18 position, shared with the Entry Permit drag.
+            // Calibrate this separately from the Approve/Deny visa anchors.
+            var target = new Game::app.vis.PointData(256, 204);
+            if (item == null || start == null)
+            {
+                Plugin.Log.LogWarning($"{paper.def?.id}: reason-stamp drag geometry is unavailable.");
+                yield break;
+            }
+
+            var initialRect = item.worldRect();
+            var initialWorld = item.worldPos();
+            if (initialRect != null &&
+                (initialRect.w < 100 || initialRect.h < 100 ||
+                 (initialWorld != null && initialWorld.y > 200)))
+            {
+                // Match Approve/Deny when the passport is still in the
+                // carousel: mount it in the desk work area first.
+                var workTarget = GetDeskWorkTarget(booth);
+                var workStart = item.autoUnclippedCenter();
+                if (workTarget != null && workStart != null)
+                {
+                    var prepareRoutine = RunStampDrag(process, item, workStart, workTarget);
+                    while (prepareRoutine.MoveNext())
+                        yield return prepareRoutine.Current;
+                    if (!IsCurrent(process))
+                        yield break;
+                    if (!DocumentActionManager.nativeDragSucceeded)
+                    {
+                        Plugin.Log.LogWarning($"{paper.def?.id}: could not prepare the document for the reason stamp.");
+                        yield break;
+                    }
+                    yield return new WaitForSecondsRealtime(0.2f);
+                    if (!IsCurrent(process))
+                        yield break;
+                    start = item.autoUnclippedCenter();
+                }
+            }
+
+            Plugin.Log.LogInfo(
+                $"{paper.def?.id}: reason stamp drag from {Point(start)} to temporary Entry Permit target {Point(target)}.");
+            var dragRoutine = RunStampDrag(process, item, start, target);
+            while (dragRoutine.MoveNext())
+                yield return dragRoutine.Current;
+            if (!IsCurrent(process))
+                yield break;
+            if (!DocumentActionManager.nativeDragSucceeded)
+            {
+                Plugin.Log.LogWarning($"{paper.def?.id}: could not drag the document for the reason stamp.");
+                yield break;
+            }
+            yield return new WaitForSecondsRealtime(0.2f);
+            if (!IsCurrent(process))
+                yield break;
+
+            var dropButton = bar.reasonDropButton;
+            var stamp = bar.reasonStamp;
+            if (dropButton == null || stamp == null)
+            {
+                Plugin.Log.LogWarning($"{paper.def?.id}: reason stamp or its drop button is unavailable.");
+                yield break;
+            }
+
+            // Press the native reason control after positioning the document.
+            // DropButton.dropped is not a reliable completion signal here: it
+            // can remain false after the native reason click. Do not let that
+            // flag prevent the subsequent reason-stamp press.
+            Plugin.Log.LogInfo(
+                $"{paper.def?.id}: pressing the native reason button after the document drag.");
+            bar.reasonDropButton_onClick(dropButton);
+            yield return new WaitForSecondsRealtime(0.2f);
+            if (!IsCurrent(process))
+                yield break;
+
+            var approval = booth.engine?.getPaperApproval(paper.idWithIndex);
+            if (approval?.isReasoned() != true)
+            {
+                // Approve/Deny press their stamp after the same drag. Use the
+                // reason stamp as the distinct final control when the native
+                // reason button has not already applied the reason by itself.
+                Plugin.Log.LogInfo(
+                    $"{paper.def?.id}: pressing reason stamp; documentWorld={Point(item.worldPos())}; stampClick={Point(stamp.autoClickWorldPos())}.");
+                ClickStamp(stamp);
+                yield return new WaitForSecondsRealtime(0.75f);
+            }
+            if (!IsCurrent(process))
+                yield break;
+
+            approval = booth.engine?.getPaperApproval(paper.idWithIndex);
+            bool applied = approval?.isReasoned() == true;
+            Plugin.Log.LogInfo(
+                $"{paper.def?.id}: reason stamp completed; stamping={stamp.get_stamping()}; approval={approval?.ToString()}; applied={applied}.");
+            if (!applied)
+            {
+                Plugin.Log.LogWarning($"{paper.def?.id}: the game did not record the reason for denial; retry after positioning the document under the stamp.");
+                yield break;
+            }
+
+            NeuroContext.Support("Reason for denial stamped");
+            Plugin.Log.LogInfo($"{paper.def?.id}: reason for denial action completed.");
+        }
+
         private static IEnumerator RunStampDrag(StampProcess process,
             Game::play.day.booth.DeskItem item, Game::app.vis.PointData start,
             Game::app.vis.PointData target)
@@ -584,9 +775,10 @@ namespace PapersPleaseIntegration.Patches
             return string.Join(",", pointers);
         }
 
-        private static string Key(Game::play.day.booth.Paper paper, bool approved)
+        private static string Key(Game::play.day.booth.Paper paper, bool approved,
+            bool reason = false)
         {
-            return $"{paper.Pointer}:{(approved ? "approve" : "deny")}";
+            return $"{paper.Pointer}:{(reason ? "reason" : approved ? "approve" : "deny")}";
         }
 
         private static string Point(Game::app.vis.PointData point)
@@ -604,6 +796,17 @@ namespace PapersPleaseIntegration.Patches
             registeredActions.Remove(action);
             if (WebsocketConnection.Instance != null)
                 NeuroActionHandler.UnregisterActions(action);
+        }
+
+        private static void UnregisterReasonAction(IntPtr paperPointer)
+        {
+            for (int i = registeredActions.Count - 1; i >= 0; i--)
+            {
+                if (!registeredActions[i].IsReason ||
+                    registeredActions[i].PaperPointer != paperPointer)
+                    continue;
+                UnregisterAction(registeredActions[i]);
+            }
         }
 
         private static void UnregisterAll()

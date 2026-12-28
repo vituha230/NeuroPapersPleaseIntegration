@@ -116,6 +116,12 @@ namespace PapersPleaseIntegration.Patches
         public static void Document(Game::play.day.booth.Booth booth,
             Game::play.day.booth.Paper paper)
         {
+            if (EzicDecoderActionManager.IsEzicDecoderPaper(paper))
+            {
+                Support(EzicDecoderActionManager.InspectContext, false);
+                return;
+            }
+
             if (EzicCodeKeyActionManager.IsEzicCodeKeyPaper(paper))
             {
                 Support("Ezic Code Key", false);

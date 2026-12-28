@@ -48,6 +48,8 @@ namespace PapersPleaseIntegration.Patches
             string investigatorName = InvestigatorActionManager.FriendlyItemName(id);
             if (!string.IsNullOrWhiteSpace(investigatorName))
                 return investigatorName;
+            if (EzicDecoderActionManager.IsEzicDecoderId(id))
+                return "Ezic Decoder";
             if (EzicCodeKeyActionManager.IsEzicCodeKeyId(id))
                 return "Ezic Code Key";
             if (EzicActionManager.IsSpyDocsFakeId(id))
@@ -1064,6 +1066,8 @@ namespace PapersPleaseIntegration.Patches
             string investigatorName = InvestigatorActionManager.FriendlyItemName(id);
             if (!string.IsNullOrWhiteSpace(investigatorName))
                 return investigatorName;
+            if (EzicDecoderActionManager.IsEzicDecoderId(id))
+                return "Ezic Decoder";
             if (EzicCodeKeyActionManager.IsEzicCodeKeyId(id))
                 return "Ezic Code Key";
             if (PlaqueActionManager.IsArskickersId(id))
@@ -1113,7 +1117,8 @@ namespace PapersPleaseIntegration.Patches
         {
             // Business cards, spy documents, and plaques have dedicated
             // actions; never fall back to the generic inspection action.
-            if ((EzicActionManager.IsEzicGridPaper(paper) &&
+            if (EzicDecoderActionManager.IsEzicDecoderPaper(paper) ||
+                (EzicActionManager.IsEzicGridPaper(paper) &&
                  EzicAgentActionManager.ShouldSuppressGridActions(booth, paper)) ||
                 TimeBombActionManager.IsBombPaper(paper) ||
                 BusinessCardActionManager.IsBusinessCardPaper(paper) ||
@@ -1125,7 +1130,7 @@ namespace PapersPleaseIntegration.Patches
                 StringComparison.OrdinalIgnoreCase);
             bool isEzic = EzicActionManager.IsEzicPaper(paper);
             if (ActionSuspension.IsSuspended || paper?.deskItem == null ||
-                busyPapers.Contains(paper.Pointer) || IsDragInProgress ||
+                EzicDecoderActionManager.IsBusy || busyPapers.Contains(paper.Pointer) || IsDragInProgress ||
                 (!reusable && handledPapers.Contains(paper.Pointer)) ||
                 (GiveBackActionManager.IsAwaitingNextTraveler && !isLateBrothelHelp && !isEzic))
                 return;
@@ -1233,18 +1238,48 @@ namespace PapersPleaseIntegration.Patches
         }
 
         internal static IEnumerator DragWithNativeReact(Game::play.day.booth.DeskItem item,
-            Game::app.vis.PointData start, Game::app.vis.PointData target)
+            Game::app.vis.PointData start, Game::app.vis.PointData target,
+            Game::app.vis.PointData itemCenterTarget = null)
         {
             nativeDragSucceeded = false;
             if (item == null || start == null || target == null)
                 yield break;
 
             var dragStart = start;
+            var originalDragStart = start;
             activeDragItem = item;
+
+            if (itemCenterTarget != null)
+            {
+                // The unclipped center can be outside the visible hit area for
+                // oddly shaped papers, producing a large grab offset. Start at
+                // the visible center when possible; the original center remains
+                // a fallback if native hit testing rejects the visible point.
+                var visibleRect = item.worldRect();
+                if (visibleRect != null && visibleRect.w > 0 && visibleRect.h > 0)
+                {
+                    var visibleStart = new Game::app.vis.PointData(
+                        visibleRect.x + visibleRect.w / 2,
+                        visibleRect.y + visibleRect.h / 2);
+                    if (System.Math.Abs(visibleStart.x - dragStart.x) > 0.01 ||
+                        System.Math.Abs(visibleStart.y - dragStart.y) > 0.01)
+                    {
+                        Plugin.Log.LogInfo($"Exact-center drag start: visible={visibleStart.x},{visibleStart.y}; original={dragStart.x},{dragStart.y}");
+                        dragStart = visibleStart;
+                    }
+                }
+            }
 
             try
             {
                 bool started = item.startCustomDrag(dragStart);
+                if (!item.dragging && itemCenterTarget != null &&
+                    (System.Math.Abs(dragStart.x - originalDragStart.x) > 0.01 ||
+                     System.Math.Abs(dragStart.y - originalDragStart.y) > 0.01))
+                {
+                    dragStart = originalDragStart;
+                    started = item.startCustomDrag(dragStart);
+                }
 
                 // A clipped item can have an unclipped center outside its
                 // visible hit area. Retry at the visible rectangle center.
@@ -1285,10 +1320,39 @@ namespace PapersPleaseIntegration.Patches
                     elapsed += delta;
                 }
 
-                item.dragCurStagePos = target;
+                if (itemCenterTarget == null)
+                    item.dragCurStagePos = target;
+                else
+                {
+                    // Custom drags use stage/pointer coordinates, while this
+                    // caller specifies an item-centered destination. Correct
+                    // the final stage position from the actual unclipped center
+                    // so the initial grab offset does not shift the drop.
+                    for (int i = 0; i < 8; i++)
+                    {
+                        var actualCenter = item.autoUnclippedCenter();
+                        var stage = item.dragCurStagePos;
+                        if (actualCenter == null || stage == null)
+                            break;
+                        double errorX = itemCenterTarget.x - actualCenter.x;
+                        double errorY = itemCenterTarget.y - actualCenter.y;
+                        if (System.Math.Abs(errorX) < 0.05f &&
+                            System.Math.Abs(errorY) < 0.05f)
+                            break;
+                        item.dragCurStagePos = new Game::app.vis.PointData(
+                            stage.x + errorX, stage.y + errorY);
+                        item.updateCustomDrag(0.016f);
+                    }
+                }
+
                 item.updateCustomDrag(0.016f);
                 item.endCustomDrag();
                 Plugin.Log.LogInfo($"Native drag release: dragging={item.dragging}; x={item.dragCurStagePos?.x}; y={item.dragCurStagePos?.y}; duration={elapsed}; world={item.worldPos()?.x},{item.worldPos()?.y}");
+                if (itemCenterTarget != null)
+                {
+                    var finalCenter = item.autoUnclippedCenter();
+                    Plugin.Log.LogInfo($"Native drag item-center correction: final={finalCenter?.x},{finalCenter?.y}; requested={itemCenterTarget.x},{itemCenterTarget.y}");
+                }
                 nativeDragSucceeded = !item.dragging;
             }
             finally

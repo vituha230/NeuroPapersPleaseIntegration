@@ -434,7 +434,7 @@ namespace PapersPleaseIntegration.Patches
         {
             var documents = GetDocuments(booth);
             if (ActionSuspension.IsSuspended || busy || booth?.travelerEnt == null ||
-                awaitingNextTraveler)
+                EzicDecoderActionManager.IsBusy || awaitingNextTraveler)
                 return;
 
             bool canGiveBack = CanGiveBack(booth, documents);
@@ -751,14 +751,15 @@ namespace PapersPleaseIntegration.Patches
                         string.Equals(paperId, "IdentityRecord", StringComparison.OrdinalIgnoreCase);
                     bool plaquePaper = PlaqueActionManager.IsWallPaper(paper);
                     bool codeKeyPaper = EzicCodeKeyActionManager.IsEzicCodeKeyPaper(paper);
+                    bool ezicDecoderPaper = EzicDecoderActionManager.IsEzicDecoderPaper(paper);
                     bool ezicGridPaper = EzicActionManager.IsEzicGridPaper(paper);
                     bool investigatorPaper = InvestigatorActionManager.IsPoliceItem(paper);
                     bool businessCardPaper = BusinessCardActionManager.IsBusinessCardPaper(paper);
                     // Investigator papers and business cards have dedicated
                     // individual give-back actions; do not also include them
                     // in generic completion.
-                    if (!fingerprintPaper && !plaquePaper && !codeKeyPaper && !ezicGridPaper &&
-                        !investigatorPaper &&
+                    if (!fingerprintPaper && !plaquePaper && !codeKeyPaper && !ezicDecoderPaper &&
+                        !ezicGridPaper && !investigatorPaper &&
                         !businessCardPaper && !TimeBombActionManager.IsBombPaper(paper) &&
                         (paper.def?.fromTraveler == true || StampActionManager.IsVisaDocument(paper)))
                         documents.Add(paper);

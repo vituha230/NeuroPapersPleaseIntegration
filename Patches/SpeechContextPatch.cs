@@ -94,9 +94,7 @@ namespace PapersPleaseIntegration.Patches
                 if ((booth.day.id == 13 || IsCalensk(booth.day, traveler)) &&
                     string.IsNullOrWhiteSpace(prisonGuardName))
                     return "Calensk";
-                return string.IsNullOrWhiteSpace(prisonGuardName)
-                    ? "Military Person"
-                    : prisonGuardName;
+                return GetPrisonGuardSpeakerName();
             }
             if ((speakerDayId == booth.day.id && speakerIsEzicAgent) ||
                 (traveler != null && IsEzicAgent(booth.day, traveler)))
@@ -144,6 +142,9 @@ namespace PapersPleaseIntegration.Patches
             var traveler = booth.engine?.env?.traveler ?? booth.travelerEnt?.traveler;
             if (IsCalensk(booth.day, traveler))
                 return string.IsNullOrWhiteSpace(prisonGuardName) ? "Calensk" : prisonGuardName;
+            if ((speakerDayId == booth.day.id && speakerIsPrisonGuard) ||
+                (traveler != null && IsPrisonGuard(booth.day, traveler)))
+                return GetPrisonGuardSpeakerName();
             if ((speakerDayId == booth.day.id && speakerIsInvestigator) ||
                 (traveler != null && IsInvestigator(booth.day, traveler)))
                 return "Investigator";
@@ -309,6 +310,11 @@ namespace PapersPleaseIntegration.Patches
                 prisonGuardName = introducedName;
             }
 
+            return GetPrisonGuardSpeakerName();
+        }
+
+        private static string GetPrisonGuardSpeakerName()
+        {
             return string.IsNullOrWhiteSpace(prisonGuardName)
                 ? "Military Person"
                 : prisonGuardName + " (guard)";
@@ -335,12 +341,19 @@ namespace PapersPleaseIntegration.Patches
                 StringComparison.OrdinalIgnoreCase);
         }
 
+        private static bool IsPrisonGuardSpecId(string id)
+        {
+            return !string.IsNullOrWhiteSpace(id) &&
+                (id.StartsWith("PRISON_GUARD", StringComparison.OrdinalIgnoreCase) ||
+                 id.StartsWith("FRIENDLY_GUARD", StringComparison.OrdinalIgnoreCase));
+        }
+
         private static bool IsPrisonGuard(Game::play.day.Day day,
             Game::play.day.Traveler traveler)
         {
             string specId = traveler?.specId;
             if (!string.IsNullOrWhiteSpace(specId))
-                return specId.StartsWith("PRISON_GUARD", StringComparison.OrdinalIgnoreCase);
+                return IsPrisonGuardSpecId(specId);
 
             try
             {
@@ -348,8 +361,7 @@ namespace PapersPleaseIntegration.Patches
                     return true;
 
                 string nextId = day?.getNextTravelerId();
-                return traveler == null && nextId != null &&
-                    nextId.StartsWith("PRISON_GUARD", StringComparison.OrdinalIgnoreCase);
+                return traveler == null && IsPrisonGuardSpecId(nextId);
             }
             catch (Exception ex)
             {
@@ -452,25 +464,58 @@ namespace PapersPleaseIntegration.Patches
         private static bool TryGetIntroducedGuardName(string text, out string name)
         {
             name = null;
-            if (string.IsNullOrWhiteSpace(text) ||
-                text.IndexOf("guard", StringComparison.OrdinalIgnoreCase) < 0)
+            text = (text ?? string.Empty).TrimStart();
+            if (text.StartsWith("@", StringComparison.Ordinal))
+                text = text.Substring(1).TrimStart();
+            if (text.Length == 0)
                 return false;
 
             const string marker = "my name is";
             int markerIndex = text.IndexOf(marker, StringComparison.OrdinalIgnoreCase);
-            if (markerIndex < 0)
-                return false;
+            int start = -1;
+            bool simpleIntroduction = false;
 
-            int start = markerIndex + marker.Length;
+            if (markerIndex >= 0 &&
+                text.IndexOf("guard", StringComparison.OrdinalIgnoreCase) >= 0)
+            {
+                start = markerIndex + marker.Length;
+            }
+            else
+            {
+                // Friendly guards introduce themselves with "I am <name>."
+                // instead of the prison guard's "My name is <name>" line.
+                const string introduction = "I am ";
+                if (!text.StartsWith(introduction, StringComparison.OrdinalIgnoreCase))
+                    return false;
+                start = introduction.Length;
+                simpleIntroduction = true;
+            }
+
             while (start < text.Length && char.IsWhiteSpace(text[start]))
                 start++;
 
             int end = start;
-            while (end < text.Length && text[end] != '.' && text[end] != '!' &&
-                   text[end] != '?' && text[end] != '\r' && text[end] != '\n')
+            while (end < text.Length)
+            {
+                if (simpleIntroduction)
+                {
+                    if (text[end] == '.')
+                        break;
+                }
+                else if (text[end] == '.' || text[end] == '!' ||
+                         text[end] == '?' || text[end] == '\r' || text[end] == '\n')
+                    break;
                 end++;
+            }
+            if (end >= text.Length)
+                return false;
 
             name = text.Substring(start, end - start).Trim();
+            if (simpleIntroduction &&
+                (string.Equals(name, "guard", StringComparison.OrdinalIgnoreCase) ||
+                 string.Equals(name, "a guard", StringComparison.OrdinalIgnoreCase) ||
+                 string.Equals(name, "guard here", StringComparison.OrdinalIgnoreCase)))
+                return false;
             return name.Length > 0 && name.Length <= 80;
         }
     }

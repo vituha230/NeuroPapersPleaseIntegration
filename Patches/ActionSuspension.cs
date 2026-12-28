@@ -101,6 +101,7 @@ namespace PapersPleaseIntegration.Patches
             SearchActionManager.Suspend();
             PhotoActionManager.Suspend();
             EzicAgentActionManager.Suspend();
+            EzicDecoderActionManager.Suspend();
             EzicActionManager.Suspend();
             EzicCodeKeyActionManager.Suspend();
             InvestigatorActionManager.Suspend();

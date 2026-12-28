@@ -276,7 +276,8 @@ namespace PapersPleaseIntegration.Patches
         internal static bool CanAlign(Game::play.day.booth.Booth booth)
         {
             if (booth?.day == null || ActionSuspension.IsSuspended || busy ||
-                returnBusy || returnRequested || EzicAgentActionManager.ShouldSuppressAlignment(booth) ||
+                EzicDecoderActionManager.IsBusy || returnBusy || returnRequested ||
+                EzicAgentActionManager.ShouldSuppressAlignment(booth) ||
                 DocumentActionManager.IsDragInProgress || GiveBackActionManager.IsBusy ||
                 EzicActionManager.IsBusy)
                 return false;

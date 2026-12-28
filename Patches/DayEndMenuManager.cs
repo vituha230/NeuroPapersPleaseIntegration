@@ -276,11 +276,6 @@ namespace PapersPleaseIntegration.Patches
         private static bool HasCreditsFor(Game::play.night.ent.BudgetEnt budget,
             Game::play.night.ent.BudgetLineEnt line)
         {
-            // Ezic Gift is a free story bonus, not a maintenance expense.
-            // Native cost values must not restrict selecting it.
-            if (IsEzicGift(line))
-                return true;
-
             var model = budget?.family?.budget;
             if (model == null || line?.budgetLine == null)
                 return true;
@@ -464,8 +459,10 @@ namespace PapersPleaseIntegration.Patches
         {
             if (line?.budgetLine == null)
                 return false;
+            // Ezic Gift is a required story bonus, not a player-selectable
+            // expense. Keep it in the summary, but never add a toggle action.
             if (IsEzicGift(line))
-                return true;
+                return false;
             try
             {
                 if (IsInformationLine(line.budgetLine) ||

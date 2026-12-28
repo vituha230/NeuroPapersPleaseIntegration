@@ -16,10 +16,10 @@ public class Plugin : BasePlugin
     public static bool debug_mode = true;
 
     // Debug day selection on the load screen. Set to 0 to use the latest save.
-    public static int debug_start_day = 16;
+    public static int debug_start_day = 18;
 
     // Debug-only: invoke the native day-16 runner attack from Start day.
-    public static bool debug_trigger_day16_attack = true;
+    public static bool debug_trigger_day16_attack = false;
 
     // Show a native-validity debug overlay in the top-left corner.
     public static bool debug_show_traveller_valid = true;
@@ -68,6 +68,7 @@ public class Plugin : BasePlugin
         Harmony.CreateAndPatchAll(typeof(Patches.SearchActionManager));
         Harmony.CreateAndPatchAll(typeof(Patches.PhotoActionManager));
         Harmony.CreateAndPatchAll(typeof(Patches.EzicAgentActionManager));
+        Harmony.CreateAndPatchAll(typeof(Patches.EzicDecoderActionManager));
         Harmony.CreateAndPatchAll(typeof(Patches.EzicActionManager));
         Harmony.CreateAndPatchAll(typeof(Patches.EzicCodeKeyActionManager));
         Harmony.CreateAndPatchAll(typeof(Patches.InvestigatorActionManager));
