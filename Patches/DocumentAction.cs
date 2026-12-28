@@ -114,6 +114,7 @@ namespace PapersPleaseIntegration.Patches
         private static int arrivalDayId = -1;
         private static int travellerReadyDayId = -1;
         private static bool arrivalContextPending;
+        private static bool arrivalMeasurementsSent;
         private static double arrivalContextStartedAt;
         private static double arrivalContextReadySince = -1;
         private static int arrivalContextLastDocumentCount = -1;
@@ -626,6 +627,7 @@ namespace PapersPleaseIntegration.Patches
                 travellerReadyDayId = -1;
                 StartDayActionManager.ClearNextTravellerCalled();
                 arrivalContextPending = true;
+                arrivalMeasurementsSent = false;
                 arrivalContextStartedAt = Time.realtimeSinceStartup;
                 arrivalContextReadySince = -1;
                 arrivalContextLastDocumentCount = -1;
@@ -731,7 +733,7 @@ namespace PapersPleaseIntegration.Patches
             if (string.IsNullOrWhiteSpace(list))
                 return;
 
-            SendArrivalContext(booth, arrivalDocuments, includeTravellerMeasurements: true);
+            SendArrivalContext(booth, arrivalDocuments);
             travellerReadyDayId = booth.day.id;
             foreach (var paper in arrivalDocuments)
             {
@@ -1057,9 +1059,10 @@ namespace PapersPleaseIntegration.Patches
         }
 
         private static void SendArrivalContext(Game::play.day.booth.Booth booth,
-            List<Game::play.day.booth.Paper> papers, bool includeTravellerMeasurements = false)
+            List<Game::play.day.booth.Paper> papers)
         {
             string wantedHint = GetWantedCriminalHint(booth);
+            string measurements = arrivalMeasurementsSent ? null : GetArrivalMeasurements(booth);
             var otherPapers = papers.FindAll(paper => !IsVisaSlip(paper));
             if (otherPapers.Count > 0)
             {
@@ -1068,11 +1071,11 @@ namespace PapersPleaseIntegration.Patches
                 string message = $"{speaker} put {list} on the counter";
                 if (!string.IsNullOrEmpty(wantedHint))
                     message += ". " + wantedHint;
-                if (includeTravellerMeasurements)
+                if (!string.IsNullOrWhiteSpace(measurements))
                 {
-                    string measurements = GetOrdinaryTravellerMeasurements(booth, speaker);
-                    if (!string.IsNullOrWhiteSpace(measurements))
-                        message += ". " + measurements;
+                    message += ". " + measurements;
+                    arrivalMeasurementsSent = true;
+                    measurements = null;
                 }
                 NeuroContext.Support(message, false);
             }
@@ -1082,26 +1085,24 @@ namespace PapersPleaseIntegration.Patches
                 string message = "You take out a Visa Slip";
                 if (!string.IsNullOrEmpty(wantedHint))
                     message += ". " + wantedHint;
+                if (!string.IsNullOrWhiteSpace(measurements))
+                {
+                    message += ". " + measurements;
+                    arrivalMeasurementsSent = true;
+                }
                 NeuroContext.Support(message, false);
             }
         }
 
-        private static string GetOrdinaryTravellerMeasurements(
-            Game::play.day.booth.Booth booth, string speaker)
+        private static string GetArrivalMeasurements(Game::play.day.booth.Booth booth)
         {
-            if (!string.Equals(speaker, "Traveller", StringComparison.Ordinal))
-                return null;
-
             try
             {
-                var traveler = booth?.engine?.env?.traveler ?? booth?.travelerEnt?.traveler;
-                if (traveler == null || traveler.get_isSpecial())
-                    return null;
                 return NeuroContext.GetWeightAndHeightText(booth);
             }
             catch (Exception ex)
             {
-                Plugin.Log.LogWarning($"Could not read ordinary traveller measurements: {ex.Message}");
+                Plugin.Log.LogWarning($"Could not read arrival measurements: {ex.Message}");
                 return null;
             }
         }
@@ -1610,6 +1611,7 @@ namespace PapersPleaseIntegration.Patches
             busyPapers.Clear();
             activeTravelerPointer = IntPtr.Zero;
             activeDayId = -1;
+            arrivalMeasurementsSent = false;
         }
     }
 }
