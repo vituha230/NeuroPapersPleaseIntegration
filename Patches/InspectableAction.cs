@@ -1,0 +1,974 @@
+extern alias Game;
+
+using System;
+using System.Collections.Generic;
+using System.Linq;
+using System.Reflection;
+using HarmonyLib;
+using Il2CppInterop.Runtime.InteropTypes;
+using NeuroSdk.Actions;
+using NeuroSdk.Json;
+using NeuroSdk.Websocket;
+
+namespace PapersPleaseIntegration.Patches
+{
+    /// <summary>
+    /// A native inspectable fact and the text shown for it on a paper page.
+    /// </summary>
+    internal sealed class InspectableField
+    {
+        public InspectableField(string path, string value, string pageId, int pageIndex)
+        {
+            Path = path;
+            Value = value;
+            PageId = pageId;
+            PageIndex = pageIndex;
+        }
+
+        public string Path { get; }
+        public string Value { get; }
+        public string PageId { get; }
+        public int PageIndex { get; }
+    }
+
+    /// <summary>
+    /// Reads inspectable names from native paper definitions. This does not
+    /// require a paper (or the rulebook) to be opened first.
+    /// </summary>
+    internal static class InspectableCatalog
+    {
+        private static readonly Dictionary<string, string> FieldAliases =
+            new(StringComparer.OrdinalIgnoreCase)
+            {
+                ["expDate"] = "ExpirationDate",
+                ["expiration"] = "ExpirationDate",
+                ["birthDate"] = "BirthDate",
+                ["dateOfBirth"] = "BirthDate",
+                ["idNumber"] = "IdNumber",
+                ["id"] = "IdNumber",
+                ["issuingCity"] = "IssuingCity",
+                ["useDate"] = "UseDate",
+                ["validOn"] = "UseDate"
+            };
+
+        internal static Game::play.day.booth.Paper FindPaper(
+            Game::play.day.booth.Booth booth, string id)
+        {
+            var node = booth?.papers?.h;
+            for (int i = 0; node != null && i < 80; i++)
+            {
+                try
+                {
+                    var paper = ((Il2CppObjectBase)node.item)
+                        .Cast<Game::play.day.booth.Paper>();
+                    if (string.Equals(paper.def?.id, id, StringComparison.OrdinalIgnoreCase) ||
+                        string.Equals(paper.deskItem?.id, id, StringComparison.OrdinalIgnoreCase) ||
+                        string.Equals(paper.idWithIndex, id, StringComparison.OrdinalIgnoreCase))
+                        return paper;
+                }
+                catch (Exception)
+                {
+                }
+                node = node.next;
+            }
+            return null;
+        }
+
+        internal static List<Game::play.day.booth.Paper> GetPapers(
+            Game::play.day.booth.Booth booth)
+        {
+            var papers = new List<Game::play.day.booth.Paper>();
+            var node = booth?.papers?.h;
+            for (int i = 0; node != null && i < 80; i++)
+            {
+                try
+                {
+                    var paper = ((Il2CppObjectBase)node.item)
+                        .Cast<Game::play.day.booth.Paper>();
+                    if (paper != null)
+                        papers.Add(paper);
+                }
+                catch (Exception)
+                {
+                }
+                node = node.next;
+            }
+            return papers;
+        }
+
+        internal static List<InspectableField> GetFields(
+            Game::play.day.booth.Booth booth,
+            Game::play.day.booth.Paper paper)
+        {
+            var fields = new List<InspectableField>();
+            if (booth?.day == null || paper?.def?.pages == null)
+                return fields;
+
+            var env = paper.boothEnv ?? booth.engine?.env ?? booth.get_boothEnv();
+            if (env?.facts == null)
+                return fields;
+
+            string paperId = paper.idWithIndex ?? paper.def.id;
+            Game::play.day.PaperNav nav = null;
+            try
+            {
+                nav = new Game::play.day.PaperNav(env, paper.def, paperId);
+            }
+            catch (Exception ex)
+            {
+                Plugin.Log.LogWarning($"Could not create paper navigation for {paperId}: {ex.Message}");
+            }
+
+            var seen = new HashSet<string>(StringComparer.Ordinal);
+            for (int pageIndex = 0; pageIndex < paper.def.pages.length; pageIndex++)
+            {
+                try
+                {
+                    if (nav != null && !nav.hasPage(pageIndex))
+                        continue;
+
+                    var page = ((Il2CppObjectBase)paper.def.pages[pageIndex])
+                        .Cast<Game::data.Page>();
+                    if (page?.marks == null)
+                        continue;
+
+                    for (int markIndex = 0; markIndex < page.marks.length; markIndex++)
+                    {
+                        try
+                        {
+                            var mark = ((Il2CppObjectBase)page.marks[markIndex])
+                                .Cast<Game::data.Mark>();
+                            if (mark == null || !mark.inspectable)
+                                continue;
+                            if (mark.link == "#next" || mark.link == "#prev")
+                                continue;
+                            if (!string.IsNullOrEmpty(mark.link) &&
+                                !mark.link.StartsWith("#", StringComparison.Ordinal) &&
+                                nav != null && !nav.hasPageFromId(mark.link))
+                                continue;
+
+                            string factId = mark.getFactId();
+                            string target = mark.getProxiedFactId();
+                            if (string.IsNullOrWhiteSpace(target))
+                                target = factId;
+                            if (string.IsNullOrWhiteSpace(target) &&
+                                !string.IsNullOrWhiteSpace(mark.text) &&
+                                mark.text.StartsWith("$", StringComparison.Ordinal))
+                                target = mark.text.Substring(1);
+                            if (string.IsNullOrWhiteSpace(target) &&
+                                !string.IsNullOrWhiteSpace(mark.imageName) &&
+                                mark.imageName.StartsWith("$", StringComparison.Ordinal))
+                                target = mark.imageName.Substring(1);
+                            if (string.IsNullOrWhiteSpace(target))
+                                continue;
+
+                            string remappedTarget = env.getRemappedFactId(target);
+                            string path = $"{paperId}/{remappedTarget}";
+                            if (!seen.Add(path))
+                                continue;
+
+                            string valueFact = factId;
+                            if (string.IsNullOrWhiteSpace(valueFact))
+                                valueFact = target;
+                            string remappedValueFact = env.getRemappedFactId(valueFact);
+                            string value = null;
+                            try
+                            {
+                                value = env.getLocalizedText(paperId, remappedValueFact);
+                            }
+                            catch (Exception)
+                            {
+                            }
+
+                            if (string.IsNullOrWhiteSpace(value))
+                            {
+                                var factValue = env.facts.getValue($"{paperId}/{remappedValueFact}");
+                                value = env.facts.getValueLocalizedText(
+                                    $"{paperId}/{remappedValueFact}", factValue?.text);
+                                if (string.IsNullOrWhiteSpace(value))
+                                    value = factValue?.localizedText ?? factValue?.text;
+                            }
+
+                            if (string.IsNullOrWhiteSpace(value) &&
+                                !string.IsNullOrWhiteSpace(mark.text) &&
+                                !mark.text.StartsWith("$", StringComparison.Ordinal))
+                                value = mark.text;
+
+                            if (mark.type is Game::data.MarkType_IMAGE)
+                                value = "(picture)";
+                            else if (mark.type is Game::data.MarkType_EMBLEM)
+                                value = "(seal)";
+                            if (string.IsNullOrWhiteSpace(value))
+                                value = "(no text)";
+
+                            fields.Add(new InspectableField(path, OneLine(value), page.id, pageIndex));
+                        }
+                        catch (Exception ex)
+                        {
+                            Plugin.Log.LogWarning($"Could not read inspectable mark on {paperId}: {ex.Message}");
+                        }
+                    }
+                }
+                catch (Exception ex)
+                {
+                    Plugin.Log.LogWarning($"Could not read paper page {paperId}/{pageIndex}: {ex.Message}");
+                }
+            }
+            return fields;
+        }
+
+        internal static List<InspectableField> GetRulebookFields(
+            Game::play.day.booth.Booth booth)
+        {
+            var rules = FindPaper(booth, "Rules");
+            if (rules == null)
+                return new List<InspectableField>();
+            return GetFields(booth, rules).Where(field =>
+                field.Path.StartsWith("Rules/", StringComparison.Ordinal)).ToList();
+        }
+
+        internal static List<string> GetAllPaths(Game::play.day.booth.Booth booth)
+        {
+            var paths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            if (booth?.day == null)
+                return new List<string>();
+
+            var env = booth.engine?.env ?? booth.get_boothEnv();
+            foreach (var paper in GetPapers(booth))
+            {
+                foreach (var field in GetFields(booth, paper))
+                    paths.Add(field.Path);
+
+                // A whole paper can be inspected when a required seal is absent.
+                try
+                {
+                    string id = paper.idWithIndex ?? paper.def?.id;
+                    if (!string.IsNullOrWhiteSpace(id) && env?.autoCanInspectFactPath(id) == true)
+                        paths.Add(id);
+                }
+                catch (Exception)
+                {
+                }
+            }
+
+            string[] boothPaths =
+            {
+                "Booth/Counter", "Booth/Face", "Booth/Clock", "Booth/Weight",
+                "Booth/Height", "Bulletin/Criminal0", "Bulletin/Criminal1",
+                "Bulletin/Criminal2", "Transcript"
+            };
+            foreach (string path in boothPaths)
+            {
+                try
+                {
+                    if (env?.autoCanInspectFactPath(path) == true)
+                        paths.Add(path);
+                }
+                catch (Exception)
+                {
+                }
+            }
+
+            // Include anything the native booth currently exposes, including
+            // custom items which do not have a normal PaperDef page.
+            try
+            {
+                var visible = booth.getAllVisibleInspectables(null);
+                if (visible != null)
+                {
+                    for (int i = 0; i < visible.length; i++)
+                    {
+                        var item = ((Il2CppObjectBase)visible[i])
+                            .Cast<Game::play.day.booth.Inspectable>();
+                        if (item?.selectable == true && !string.IsNullOrWhiteSpace(item.factPath))
+                            paths.Add(item.factPath);
+                    }
+                }
+            }
+            catch (Exception)
+            {
+            }
+
+            return paths.OrderBy(path => path, StringComparer.Ordinal).ToList();
+        }
+
+        private static int signatureTick;
+        private static int signatureDay = -1;
+        private static IntPtr signatureBooth;
+        private static IntPtr signatureTraveler;
+        private static string signatureCache;
+
+        internal static string GetSignature(Game::play.day.booth.Booth booth)
+        {
+            // Paper definitions are comparatively expensive to walk. Registration
+            // only needs a fresh signature a few times per second; validation and
+            // execution still resolve names against the live catalog.
+            int now = Environment.TickCount;
+            var traveler = booth?.engine?.env?.traveler ?? booth?.get_boothEnv()?.traveler;
+            IntPtr travelerPointer = traveler?.Pointer ?? IntPtr.Zero;
+            if (signatureCache != null && now - signatureTick < 250 &&
+                signatureDay == booth?.day?.id && signatureBooth == booth?.Pointer &&
+                signatureTraveler == travelerPointer)
+                return signatureCache;
+
+            signatureTick = now;
+            signatureDay = booth?.day?.id ?? -1;
+            signatureBooth = booth?.Pointer ?? IntPtr.Zero;
+            signatureTraveler = travelerPointer;
+            signatureCache = string.Join("|", GetAllPaths(booth));
+            return signatureCache;
+        }
+
+        internal static string GetMissingDocumentError(
+            Game::play.day.booth.Booth booth, string first, string second)
+        {
+            foreach (string requested in new[] { first, second })
+            {
+                if (string.IsNullOrWhiteSpace(requested))
+                    continue;
+                string normalized = requested.Trim().Trim('[', ']').Replace('\\', '/');
+                int slash = normalized.IndexOf('/');
+                if (slash <= 0 || slash == normalized.Length - 1)
+                    continue;
+
+                string root = normalized.Substring(0, slash);
+                if (IsNonDocumentRoot(root) || FindPaper(booth, root) != null)
+                    continue;
+                if (!IsKnownDocumentRoot(root) && !WasExpectedPaper(booth, root))
+                    continue;
+
+                return $"[{root}] is not available for this traveller, so the discrepancy cannot be checked. Provide the document first.";
+            }
+            return null;
+        }
+
+        private static bool IsNonDocumentRoot(string root)
+        {
+            return string.Equals(root, "Booth", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(root, "Bulletin", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(root, "Rules", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(root, "Transcript", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(root, "Speech", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(root, "Traveler", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(root, "IdentityRecord", StringComparison.OrdinalIgnoreCase);
+        }
+
+        private static bool IsKnownDocumentRoot(string root)
+        {
+            string[] known =
+            {
+                "Passport", "EntryPermit", "EntryTicket", "IdSupplement", "IdCard",
+                "WorkPermit", "DiplomaticAuth", "AsylumGrant", "AccessPermit", "Visa",
+                "BizCard", "BusinessCard", "Fingerprints", "FingerprintsBlank", "Photo"
+            };
+            string baseRoot = root;
+            while (baseRoot.Length > 0 && char.IsDigit(baseRoot[baseRoot.Length - 1]))
+                baseRoot = baseRoot.Substring(0, baseRoot.Length - 1);
+            baseRoot = baseRoot.TrimEnd('_');
+            return Array.Exists(known, id =>
+                string.Equals(id, baseRoot, StringComparison.OrdinalIgnoreCase));
+        }
+
+        private static bool WasExpectedPaper(
+            Game::play.day.booth.Booth booth, string root)
+        {
+            try
+            {
+                var env = booth?.engine?.env ?? booth?.get_boothEnv();
+                if (env?.hadPaper(root) == true)
+                    return true;
+                var ids = env?.traveler?.initialPaperIds;
+                var node = ids?.h;
+                for (int i = 0; node != null && i < 100; i++)
+                {
+                    string id = node.item?.ToString();
+                    if (string.IsNullOrWhiteSpace(id))
+                    {
+                        node = node.next;
+                        continue;
+                    }
+                    if (string.Equals(id, root, StringComparison.OrdinalIgnoreCase) ||
+                        (id.StartsWith(root, StringComparison.OrdinalIgnoreCase) &&
+                         id.Length > root.Length &&
+                         id.Substring(root.Length).TrimStart('_').All(char.IsDigit)))
+                        return true;
+                    node = node.next;
+                }
+            }
+            catch (Exception)
+            {
+            }
+            return false;
+        }
+
+        internal static string ResolvePath(Game::play.day.booth.Booth booth, string name)
+        {
+            if (string.IsNullOrWhiteSpace(name))
+                return null;
+
+            string requested = name.Trim().Trim('[', ']').Trim().Replace('\\', '/');
+            var paths = GetAllPaths(booth);
+            var exact = paths.FirstOrDefault(path =>
+                string.Equals(path, requested, StringComparison.OrdinalIgnoreCase));
+            if (exact != null)
+                return exact;
+
+            int slash = requested.IndexOf('/');
+            if (slash <= 0 || slash == requested.Length - 1)
+                return null;
+
+            string root = requested.Substring(0, slash);
+            string field = requested.Substring(slash + 1);
+            string canonicalField;
+            if (!FieldAliases.TryGetValue(field, out canonicalField))
+                canonicalField = field;
+
+            string aliased = $"{root}/{canonicalField}";
+            var aliasMatch = paths.FirstOrDefault(path =>
+                string.Equals(path, aliased, StringComparison.OrdinalIgnoreCase));
+            if (aliasMatch != null)
+                return aliasMatch;
+
+            // Also accept lower-camel versions of ordinary native field names.
+            var normalizedMatch = paths.FirstOrDefault(path =>
+            {
+                int pathSlash = path.IndexOf('/');
+                return pathSlash > 0 &&
+                    string.Equals(path.Substring(0, pathSlash), root,
+                        StringComparison.OrdinalIgnoreCase) &&
+                    NormalizeField(path.Substring(pathSlash + 1)) == NormalizeField(field);
+            });
+            return normalizedMatch;
+        }
+
+        private static string NormalizeField(string field)
+        {
+            return new string(field.Where(char.IsLetterOrDigit).Select(char.ToLowerInvariant).ToArray());
+        }
+
+        private static readonly string[] AlwaysAvailableCounterPaths =
+        {
+            "Booth/Counter", "Booth/Face", "Booth/Clock", "Booth/Weight", "Booth/Height"
+        };
+
+        internal static string CounterInspectableTags => string.Join(", ",
+            AlwaysAvailableCounterPaths.Select(path => $"[{path}]"));
+
+        internal static string GetPaperInspectableTags(
+            Game::play.day.booth.Booth booth, Game::play.day.booth.Paper paper)
+        {
+            var paths = new List<string>();
+            string paperId = paper?.idWithIndex ?? paper?.def?.id;
+            if (string.IsNullOrWhiteSpace(paperId))
+                return string.Empty;
+
+            string prefix = paperId + "/";
+            try
+            {
+                foreach (var field in GetFields(booth, paper))
+                {
+                    if (field.Path?.StartsWith(prefix, StringComparison.Ordinal) == true)
+                        paths.Add(field.Path);
+                }
+
+                var visible = booth?.getAllVisibleInspectables(null);
+                if (visible != null)
+                {
+                    for (int i = 0; i < visible.length; i++)
+                    {
+                        var item = ((Il2CppObjectBase)visible[i])
+                            .Cast<Game::play.day.booth.Inspectable>();
+                        if (item?.selectable == true &&
+                            item.factPath?.StartsWith(prefix, StringComparison.Ordinal) == true)
+                            paths.Add(item.factPath);
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                Plugin.Log.LogWarning($"Could not enumerate inspectable tags for {paperId}: {ex.Message}");
+            }
+
+            // The transcript can be read from captured speech before its native
+            // page is exposed. Keep its stable inspectable tag in that case too.
+            if (paths.Count == 0 &&
+                string.Equals(paper.def?.id, "Transcript", StringComparison.OrdinalIgnoreCase))
+                paths.Add(prefix + "Speech");
+
+            return string.Join(", ", paths.Distinct(StringComparer.OrdinalIgnoreCase)
+                .Select(path => $"[{path}]"));
+        }
+
+        internal static string FormatContext(string path, string text)
+        {
+            return string.IsNullOrWhiteSpace(path) || string.IsNullOrWhiteSpace(text)
+                ? text
+                : $"[{path}] {text}";
+        }
+
+        internal static void SendRules(Game::play.day.booth.Booth booth)
+        {
+            var fields = GetRulebookFields(booth)
+                .Where(ShouldShowRulebookField)
+                .ToList();
+            if (fields.Count == 0)
+            {
+                NeuroContext.Support("No inspectable rulebook fields are currently available.");
+                return;
+            }
+
+            var lines = fields.Select(field =>
+                $"[{field.Path}] {FormatRulebookValue(field)}");
+            string message = "Rules in effect today (inspectable fields):\n" +
+                string.Join("\n", lines);
+            Plugin.Log.LogInfo($"check rules: sending {fields.Count} visible native inspectable rulebook fields without opening the book.");
+            NeuroContext.Support(message);
+        }
+
+        private static bool ShouldShowRulebookField(InspectableField field)
+        {
+            string name = RulebookFieldName(field);
+
+            // The single issuing-city position and upgrade marks are rulebook
+            // navigation/location helpers, not rules the player needs to read.
+            if (string.Equals(name, "IssuingCity", StringComparison.OrdinalIgnoreCase) ||
+                name.StartsWith("Upgrade", StringComparison.OrdinalIgnoreCase))
+                return false;
+
+            // These two native fields are image-only seals. Keep them and give
+            // them useful descriptions below instead of hiding them as blanks.
+            if (IsMoaOrMolSeal(name))
+                return true;
+
+            // Blank marks such as Rule8/Rule9 are hidden rule slots, not rules
+            // currently in effect. Do not expose them as '(no text)' entries.
+            return !string.IsNullOrWhiteSpace(field.Value) &&
+                !string.Equals(field.Value, "(no text)", StringComparison.OrdinalIgnoreCase);
+        }
+
+        private static string FormatRulebookValue(InspectableField field)
+        {
+            string name = RulebookFieldName(field);
+            if (string.Equals(name, "SealsMoa", StringComparison.OrdinalIgnoreCase))
+                return "(image of MOA seal)";
+            if (string.Equals(name, "SealsMol", StringComparison.OrdinalIgnoreCase))
+                return "(image of MOL seal)";
+
+            // Native image marks may expose either the .png fact text or a
+            // generic '(picture)'/'(seal)' placeholder. Never show a filename
+            // or a technical placeholder in the player-facing rule dump.
+            if (IsPng(field.Value) ||
+                string.Equals(field.Value, "(picture)", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(field.Value, "(seal)", StringComparison.OrdinalIgnoreCase))
+                return DescribeRulebookImage(IsPng(field.Value) ? field.Value : name);
+
+            return field.Value;
+        }
+
+        private static string RulebookFieldName(InspectableField field)
+        {
+            int slash = field.Path?.IndexOf('/') ?? -1;
+            return slash >= 0 ? field.Path.Substring(slash + 1) : field.Path ?? string.Empty;
+        }
+
+        private static bool IsMoaOrMolSeal(string name)
+        {
+            return string.Equals(name, "SealsMoa", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(name, "SealsMol", StringComparison.OrdinalIgnoreCase);
+        }
+
+        private static bool IsPng(string value)
+        {
+            return !string.IsNullOrWhiteSpace(value) &&
+                value.Trim().EndsWith(".png", StringComparison.OrdinalIgnoreCase);
+        }
+
+        private static string DescribeRulebookImage(string imageName)
+        {
+            string name = imageName ?? string.Empty;
+            int slash = name.LastIndexOf('/');
+            if (slash >= 0)
+                name = name.Substring(slash + 1);
+            if (IsPng(name))
+                name = name.Substring(0, name.Length - 4);
+
+            // Use the same player-facing wording for all diplomatic seals and
+            // the other seal images, rather than exposing internal filenames.
+            if (name.IndexOf("Seal", StringComparison.OrdinalIgnoreCase) >= 0)
+                return "(image of the seal)";
+            if (name.StartsWith("Passport", StringComparison.OrdinalIgnoreCase))
+                return "(image of the passport)";
+            if (name.IndexOf("DiploAccess", StringComparison.OrdinalIgnoreCase) >= 0)
+                return "(image of diplomatic access)";
+
+            // Fallback for future native image marks: turn FooBar-Baz.png into
+            // '(image of Foo Bar Baz)' instead of leaking the asset name.
+            var subject = new List<char>();
+            for (int i = 0; i < name.Length; i++)
+            {
+                char c = name[i];
+                if (c == '-' || c == '_' || char.IsWhiteSpace(c))
+                {
+                    if (subject.Count > 0 && subject[subject.Count - 1] != ' ')
+                        subject.Add(' ');
+                    continue;
+                }
+                if (i > 0 && char.IsUpper(c) &&
+                    (char.IsLower(name[i - 1]) || char.IsDigit(name[i - 1])) &&
+                    subject.Count > 0 && subject[subject.Count - 1] != ' ')
+                    subject.Add(' ');
+                subject.Add(c);
+            }
+            string description = new string(subject.ToArray()).Trim();
+            if (string.IsNullOrWhiteSpace(description))
+                description = "image";
+            return $"(image of {description})";
+        }
+
+        private static string OneLine(string value)
+        {
+            return (value ?? string.Empty)
+                .Replace("<br>", " ")
+                .Replace("\r", string.Empty)
+                .Replace("\n", " ")
+                .Trim();
+        }
+    }
+
+    internal sealed class CheckRulesAction : NeuroAction
+    {
+        private readonly Game::play.day.booth.Booth booth;
+
+        public CheckRulesAction(Game::play.day.booth.Booth booth)
+        {
+            this.booth = booth;
+        }
+
+        public override string Name => "check rules";
+        protected override string Description =>
+            "Dump every inspectable rulebook field without opening the rulebook.";
+        protected override JsonSchema Schema => null;
+
+        protected override ExecutionResult Validate(ActionJData actionData)
+        {
+            return InspectableActionManager.CanUse(booth)
+                ? ExecutionResult.Success("Processing...")
+                : ExecutionResult.Failure("The rulebook is not currently available.");
+        }
+
+        protected override void Execute()
+        {
+            InspectableCatalog.SendRules(booth);
+        }
+    }
+
+    internal sealed class CheckDiscrepancyData
+    {
+        public string First { get; set; }
+        public string Second { get; set; }
+    }
+
+    internal sealed class CheckDiscrepancyAction : NeuroAction<CheckDiscrepancyData>
+    {
+        private readonly Game::play.day.booth.Booth booth;
+
+        public CheckDiscrepancyAction(Game::play.day.booth.Booth booth)
+        {
+            this.booth = booth;
+        }
+
+        public override string Name => "Check discrepancy";
+        protected override string Description =>
+            "Open inspection mode, select two internal inspectable names, and compare them automatically.\n" +
+            "Inspectables that are always available (Counter group): " +
+            InspectableCatalog.CounterInspectableTags;
+
+        protected override JsonSchema Schema
+        {
+            get
+            {
+                var paths = InspectableCatalog.GetAllPaths(booth);
+                JsonSchema pathSchema = paths.Count == 0
+                    ? QJS.Type(JsonSchemaType.String)
+                    : QJS.Enum(paths);
+                return new JsonSchema
+                {
+                    Type = JsonSchemaType.Object,
+                    Required = new List<string> { "first", "second" },
+                    Properties = new Dictionary<string, JsonSchema>
+                    {
+                        ["first"] = pathSchema,
+                        ["second"] = pathSchema
+                    }
+                };
+            }
+        }
+
+        protected override ExecutionResult Validate(ActionJData actionData,
+            out CheckDiscrepancyData parsedData)
+        {
+            parsedData = null;
+            string first = actionData.GetValue<string>("first") ??
+                actionData.GetValue<string>("firstFact") ??
+                actionData.GetValue<string>("fact1");
+            string second = actionData.GetValue<string>("second") ??
+                actionData.GetValue<string>("secondFact") ??
+                actionData.GetValue<string>("fact2");
+
+            string missingDocument = InspectableCatalog.GetMissingDocumentError(
+                booth, first, second);
+            if (missingDocument != null)
+                return ExecutionResult.Failure(missingDocument);
+
+            string canonicalFirst = InspectableCatalog.ResolvePath(booth, first);
+            string canonicalSecond = InspectableCatalog.ResolvePath(booth, second);
+            if (canonicalFirst == null || canonicalSecond == null)
+                return ExecutionResult.Failure(
+                    "Choose two inspectable names from the list, for example [Passport/ExpirationDate] and [Booth/Clock].");
+            if (string.Equals(canonicalFirst, canonicalSecond, StringComparison.OrdinalIgnoreCase))
+                return ExecutionResult.Failure("Choose two different inspectable names.");
+            if (!InspectionModeManager.CanStartComparison(booth))
+                return ExecutionResult.Failure("Inspection mode is not currently available.");
+
+            parsedData = new CheckDiscrepancyData
+            {
+                First = canonicalFirst,
+                Second = canonicalSecond
+            };
+            return ExecutionResult.Success("Processing...");
+        }
+
+        protected override void Execute(CheckDiscrepancyData parsedData)
+        {
+            InspectionModeManager.StartComparison(booth, parsedData.First, parsedData.Second);
+        }
+    }
+
+    internal static class InspectableActionManager
+    {
+        private static readonly List<INeuroAction> registeredActions = new();
+        private static int registeredDayId = -1;
+        private static IntPtr registeredBoothPointer;
+        private static IntPtr registeredRulesPointer;
+        private static IntPtr registeredTravelerPointer;
+        private static string registeredSignature;
+
+        [HarmonyPatch(typeof(Game::play.day.booth.Booth), "update")]
+        [HarmonyPostfix]
+        private static void Track( Game::play.day.booth.Booth __instance)
+        {
+            try
+            {
+                string blockReason = GetRegistrationBlockReason(__instance);
+                if (blockReason != null)
+                {
+                    Unregister(blockReason);
+                    return;
+                }
+
+                // The rulebook paper definition is enough for check rules.
+                // Its deskItem can legitimately be null while the book is
+                // docked or being inspected; that must not remove both actions.
+                var rules = InspectableCatalog.FindPaper(__instance, "Rules");
+                if (WebsocketConnection.Instance == null)
+                {
+                    Unregister("websocket connection is unavailable");
+                    return;
+                }
+                IntPtr rulesPointer = rules?.Pointer ?? IntPtr.Zero;
+
+                var traveler = __instance.engine?.env?.traveler ?? __instance.get_boothEnv()?.traveler;
+                string signature = InspectableCatalog.GetSignature(__instance);
+                if (registeredActions.Count == 2 && registeredDayId == __instance.day.id &&
+                    registeredBoothPointer == __instance.Pointer &&
+                    registeredRulesPointer == rulesPointer &&
+                    registeredTravelerPointer == (traveler?.Pointer ?? IntPtr.Zero) &&
+                    registeredSignature == signature)
+                    return;
+
+                var actions = new INeuroAction[]
+                {
+                    new CheckRulesAction(__instance),
+                    new CheckDiscrepancyAction(__instance)
+                };
+                // The old rulebook and inspection commands only re-register
+                // when their identity changes. The SDK's RegisterActions
+                // replaces same-name actions and sends only actions/register;
+                // calling Unregister first can queue an unregister after the
+                // replacement when the catalog changes during traveller arrival.
+                NeuroActionHandler.RegisterActions(actions);
+                registeredActions.Clear();
+                registeredActions.AddRange(actions);
+                registeredDayId = __instance.day.id;
+                registeredBoothPointer = __instance.Pointer;
+                registeredRulesPointer = rulesPointer;
+                registeredTravelerPointer = traveler?.Pointer ?? IntPtr.Zero;
+                registeredSignature = signature;
+                Plugin.Log.LogInfo("Registered player actions 'check rules' and 'Check discrepancy'.");
+            }
+            catch (Exception ex)
+            {
+                Plugin.Log.LogWarning($"Inspectable action registration failed: {ex.Message}");
+                Unregister("registration exception");
+            }
+        }
+
+        internal static bool CanUse(Game::play.day.booth.Booth booth)
+        {
+            return !ActionSuspension.IsSuspended && booth?.day != null &&
+                StartDayActionManager.CanRegisterDayActions(booth.day.id) &&
+                !GiveBackActionManager.IsAwaitingNextTraveler;
+        }
+
+        private static string GetRegistrationBlockReason(
+            Game::play.day.booth.Booth booth)
+        {
+            if (ActionSuspension.IsSuspended)
+                return "action suspension";
+            if (booth?.day == null)
+                return "day is unavailable";
+            if (!StartDayActionManager.CanRegisterDayActions(booth.day.id))
+                return "day actions are not ready";
+            if (booth.introRevealTextEnt?.visible != false)
+                return "intro reveal is visible";
+            if (GiveBackActionManager.IsAwaitingNextTraveler)
+                return "waiting for the next traveller";
+            // Keep Check discrepancy registered during its own automatic
+            // comparison so a newer request can replace the older one.
+            return null;
+        }
+
+        internal static void Suspend()
+        {
+            Unregister("action suspension");
+        }
+
+        private static void Unregister(string reason = null)
+        {
+            bool hadActions = registeredActions.Count > 0;
+            if (hadActions && WebsocketConnection.Instance != null)
+                NeuroActionHandler.UnregisterActions(registeredActions);
+            if (hadActions && !string.IsNullOrWhiteSpace(reason))
+                Plugin.Log.LogInfo(
+                    $"Unregistered player actions 'check rules' and 'Check discrepancy': {reason}.");
+            registeredActions.Clear();
+            registeredDayId = -1;
+            registeredBoothPointer = IntPtr.Zero;
+            registeredRulesPointer = IntPtr.Zero;
+            registeredTravelerPointer = IntPtr.Zero;
+            registeredSignature = null;
+        }
+    }
+
+    /// <summary>
+    /// Captures the native Bootstrap object so the game's own auto-inspection
+    /// planner can be used without replacing it with a custom mouse router.
+    /// </summary>
+    internal static class InspectionNativeBridge
+    {
+        internal static Game::play.Bootstrap Bootstrap { get; private set; }
+        internal static Game::test.auto.AutoEnv Env { get; private set; }
+        internal static Game::test.auto.AutoInput Input { get; private set; }
+        internal static bool Active { get; set; }
+
+        internal static void Capture(Game::play.Bootstrap bootstrap)
+        {
+            if (bootstrap?.layout == null || bootstrap.Pointer == Bootstrap?.Pointer)
+                return;
+            Bootstrap = bootstrap;
+            Env = null;
+            Input = null;
+        }
+
+        internal static Game::test.auto.AutoEnv CreateEnv()
+        {
+            if (Bootstrap?.layout == null)
+                return null;
+            Env = new Game::test.auto.AutoEnv(Bootstrap, null);
+            return Env;
+        }
+
+        internal static bool Step(ref Game::app.ent.Input realInput)
+        {
+            if (!Active)
+                return false;
+
+            if (Input == null)
+            {
+                var rect = realInput?.limitRect;
+                if (rect == null)
+                    return false;
+                double oldDelta = Game::app.Clock.fixedFrameDelta;
+                try
+                {
+                    Input = new Game::test.auto.AutoInput(rect);
+                }
+                finally
+                {
+                    Game::app.Clock.fixedFrameDelta = oldDelta;
+                }
+
+                // AutoInput uses the game's 20 Hz action clock. The game is
+                // running at 60 Hz here, so slow the movement and lengthen the
+                // button/cooldown frames just as the native auto-player does.
+                const double scale = 3.0;
+                Input.kDragPixelsPerFrame /= scale;
+                Input.kSwipeFrameCount = (int)(Input.kSwipeFrameCount * scale);
+                Input.kSwipeCooldownFrameCount = (int)(Input.kSwipeCooldownFrameCount * scale);
+                Input.kDefaultButtonDownFrameCount = (int)(Input.kDefaultButtonDownFrameCount * scale);
+                Input.kButtonUpFrameCount = (int)(Input.kButtonUpFrameCount * scale);
+                Input.kDefaultCooldownFrameCount = (int)(Input.kDefaultCooldownFrameCount * scale);
+            }
+
+            realInput = Input.stepAndGetInput();
+            return true;
+        }
+
+        internal static void Reset()
+        {
+            Active = false;
+            Env = null;
+            Input = null;
+        }
+    }
+
+    [HarmonyPatch]
+    internal static class InspectionBootstrapPatch
+    {
+        private static IEnumerable<MethodBase> TargetMethods()
+        {
+            return AccessTools.GetDeclaredMethods(typeof(Game::play.Bootstrap))
+                .Where(method => !method.IsStatic && !method.IsSpecialName &&
+                    !method.Name.StartsWith("__hx", StringComparison.Ordinal));
+        }
+
+        private static void Postfix(object __instance)
+        {
+            InspectionNativeBridge.Capture(__instance as Game::play.Bootstrap);
+        }
+    }
+
+    [HarmonyPatch]
+    internal static class InspectionGameInputPatch
+    {
+        private static MethodBase TargetMethod()
+        {
+            return AccessTools.Method(AccessTools.TypeByName("Game"), "update");
+        }
+
+        private static void Prefix(ref Game::app.ent.Input __0)
+        {
+            InspectionNativeBridge.Step(ref __0);
+        }
+    }
+
+    [HarmonyPatch(typeof(Game::test.auto.AutoEnv), "getRouteTabNode")]
+    internal static class InspectionNoRoutePatch
+    {
+        private static bool Prefix(ref Game::data.Node __result)
+        {
+            __result = null;
+            return false;
+        }
+    }
+}

@@ -52,7 +52,7 @@ namespace PapersPleaseIntegration.Patches
             if (time == null && string.IsNullOrWhiteSpace(dateText))
                 return null;
 
-            return $"Time: {time ?? "unavailable"}\nDate: {dateText ?? "unavailable"}";
+            return $"[Booth/Clock] Time: {time ?? "unavailable"} Date: {dateText ?? "unavailable"}";
         }
 
         public static string GetWeightAndHeightText(Game::play.day.booth.Booth booth)
@@ -64,7 +64,7 @@ namespace PapersPleaseIntegration.Patches
             int weight = traveler.weight;
             int height = traveler.get_heightInCm();
             Plugin.Log.LogInfo($"Check weight and height: native traveller weight={weight}kg; height={height}cm");
-            return $"Weight: {weight}kg\nHeight: {height}cm";
+            return $"[Booth/Weight] Weight: {weight}kg [Booth/Height] Height: {height}cm";
         }
 
         private static string FormatClockHour(double hour)
@@ -236,8 +236,8 @@ namespace PapersPleaseIntegration.Patches
             {
                 var value = env.facts.getValue(path);
                 // Use the native fact localization where available. The
-                // EntryTicket/UseDate value is only a date; its "VALID ON"
-                // label is part of the ticket image, so FriendlyField supplies it.
+                // bracketed internal path already identifies the field, so
+                // do not prepend a second friendly label to the value.
                 string text = env.facts.getValueLocalizedText(path, value?.text);
                 if (string.IsNullOrWhiteSpace(text))
                     text = value?.localizedText;
@@ -261,7 +261,7 @@ namespace PapersPleaseIntegration.Patches
                     if (!string.IsNullOrWhiteSpace(hint))
                         text = $"{text} ({hint})";
                 }
-                parts.Add($"{FriendlyField(field)}: {text}");
+                parts.Add(InspectableCatalog.FormatContext(path, text));
             }
 
             if (isPezpert)
@@ -357,7 +357,7 @@ namespace PapersPleaseIntegration.Patches
                     text = value?.localizedText;
                 if (string.IsNullOrWhiteSpace(text))
                     text = value?.text;
-                return text;
+                return InspectableCatalog.FormatContext(path, text);
             }
             catch (Exception ex)
             {
@@ -411,25 +411,6 @@ namespace PapersPleaseIntegration.Patches
         {
             return System.Text.RegularExpressions.Regex.Replace(
                 value, @"[^A-Za-z0-9]", string.Empty).ToUpperInvariant();
-        }
-
-        private static string FriendlyField(string field)
-        {
-            switch (field)
-            {
-                case "BirthDate":
-                    return "Date of birth";
-                case "ExpirationDate":
-                    return "Expiration date";
-                case "UseDate":
-                    return "Valid on";
-                case "IdNumber":
-                    return "ID number";
-                case "IssuingCity":
-                    return "Issuing city";
-                default:
-                    return field;
-            }
         }
 
         public static void Newspaper(Game::play.screen.NewsScreen screen)
@@ -633,12 +614,14 @@ namespace PapersPleaseIntegration.Patches
             Game::play.day.booth.Paper paper, Game::data.FactSet facts, string factId)
         {
             string text;
+            string contextPath = null;
             try
             {
                 // Paper's remapper turns Rule0/Rule1/... into the rules active
                 // for this day. Passing the '$' would bypass that remapping.
                 string remapped = paper.getRemappedFactId(factId);
-                var value = facts?.getValue("Rules/" + remapped);
+                contextPath = "Rules/" + remapped;
+                var value = facts?.getValue(contextPath);
                 text = value?.localizedText;
                 if (string.IsNullOrWhiteSpace(text))
                     text = value?.text;
@@ -656,12 +639,9 @@ namespace PapersPleaseIntegration.Patches
                 text.StartsWith("BLANK:", StringComparison.OrdinalIgnoreCase))
                 return AddRulebookImageLabel(parts, factId);
 
-            if (factId.EndsWith("IssuingCities", StringComparison.OrdinalIgnoreCase))
-                Add(parts, "Issuing cities:");
-            else if (factId.EndsWith("Districts", StringComparison.OrdinalIgnoreCase))
-                Add(parts, "Districts:");
-
-            Add(parts, text);
+            // The bracketed path already names the issuing-city or district
+            // list; a second label would only repeat the same information.
+            Add(parts, InspectableCatalog.FormatContext(contextPath, text));
             return true;
         }
 

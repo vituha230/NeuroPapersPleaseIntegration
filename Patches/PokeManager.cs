@@ -89,8 +89,14 @@ namespace PapersPleaseIntegration.Patches
             bool dayActive = IsDayActive(dayId);
             bool dialogueSuspended = !attackActive && IsDialogueActive(dayId);
             bool nextCalled = dayId >= 0 && StartDayActionManager.IsNextTravellerCalled(dayId);
-            bool naturalAvailable = dayActive && !suspended && !dialogueSuspended &&
-                (attackActive || ShouldPokeNatural(dayId));
+            bool initialActionAvailable =
+                StartDayActionManager.IsInitialStartDayActionAvailable(dayId);
+            // The initial Start day action is available before completedDayId
+            // is set. It is a valid poke window too; requiring dayActive here
+            // prevented the very first poke from ever starting.
+            bool naturalAvailable = dayId >= 0 && !suspended && !dialogueSuspended &&
+                (initialActionAvailable ||
+                 (dayActive && (attackActive || ShouldPokeNatural(dayId))));
 
             if (suspended || !dayActive || naturalAvailable || dialogueSuspended)
             {
@@ -360,10 +366,11 @@ namespace PapersPleaseIntegration.Patches
                 while (running && currentGeneration == generation &&
                     ShouldPoke(dayId))
                 {
-                    // Day 16+ uses the requested fast-poke window. The day
-                    // cutoff above prevents this loop before day 16.
+                    // Only the active border attack uses the reduced pause.
+                    // Ordinary player-action windows keep a random 4-6 second
+                    // delay, including on days 16+.
                     bool attackActive = IsTerroristAttackActive(dayId);
-                    bool fastPoke = dayId >= 16;
+                    bool fastPoke = attackActive;
                     float delay = fastPoke
                         ? 2f + (float)Random.NextDouble()
                         : 4f + (float)Random.NextDouble() * 2f;
@@ -429,12 +436,13 @@ namespace PapersPleaseIntegration.Patches
             if (StartDayActionManager.IsInitialStartDayActionAvailable(dayId))
                 return true;
 
-            // Once the traveller arrival message has been sent, poke while
-            // the traveller is processed. Calling next traveller ends this
-            // window only after that traveller was fully processed; a stale
-            // action must not suppress pokes while work is still remaining.
-            // A new arrival clears the marker for the next window.
-            return DocumentActionManager.IsTravellerReady(dayId) &&
+            // After Start day, the player has a normal action window even
+            // before the first traveller's documents arrive. Keep poking until
+            // the next-traveller call is fully processed; a new arrival clears
+            // that marker and opens the next window. The traveller-ready check
+            // remains as a fallback for native/manual day-start transitions.
+            return (StartDayActionManager.IsDayStarted(dayId) ||
+                    DocumentActionManager.IsTravellerReady(dayId)) &&
                 !StartDayActionManager.IsNextTravellerCalled(dayId);
         }
 

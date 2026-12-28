@@ -144,6 +144,9 @@ namespace PapersPleaseIntegration.Patches
     {
         private static ActionWindow currentWindow;
         private static InspectionModeAction registeredAction;
+        // Temporary: hide the old player action; automatic Check discrepancy
+        // continues to use the native inspection planner directly.
+        private static bool hideInspectionModeAction = true;
         private static int registeredDayId = -1;
         private static IntPtr registeredBoothPointer = IntPtr.Zero;
         private static bool startBusy;
@@ -161,6 +164,13 @@ namespace PapersPleaseIntegration.Patches
         private static string comparisonText;
         private static readonly List<InspectionItem> sessionItems = new();
         private static readonly List<InspectionItem> currentItems = new();
+        private static bool automaticComparison;
+        private static bool automaticRoutineRunning;
+        private static string automaticFirstPath;
+        private static string automaticSecondPath;
+
+        internal static bool IsSessionActive => sessionActive;
+        internal static bool IsAutomaticComparisonActive => automaticComparison;
 
         [HarmonyPatch(typeof(Game::play.day.booth.Booth), "update")]
         [HarmonyPostfix]
@@ -194,8 +204,19 @@ namespace PapersPleaseIntegration.Patches
 
         private static void Begin(Game::play.day.booth.Booth booth)
         {
-            if (sessionActive || booth?.inspectUi == null ||
-                ActionSuspension.IsSuspended)
+            if (sessionActive)
+            {
+                // The automatic planner opens the native UI itself. Keep the
+                // existing routine alive and refresh its native UI reference;
+                // do not start a second planner from inspectUi_onOpen.
+                if (automaticComparison && automaticRoutineRunning)
+                {
+                    activeBooth = booth;
+                    activeUi = booth?.inspectUi;
+                }
+                return;
+            }
+            if (booth?.inspectUi == null || ActionSuspension.IsSuspended)
                 return;
 
             activeBooth = booth;
@@ -212,14 +233,28 @@ namespace PapersPleaseIntegration.Patches
             int generation = ++choiceGeneration;
 
             EnsureCoroutineHost();
-            MainThreadUtil.Instance.StartCoroutine(BeginAfterOpen(generation));
-            Plugin.Log.LogInfo("Inspection mode opened; preparing item choices.");
+            if (automaticComparison)
+            {
+                automaticRoutineRunning = true;
+                MainThreadUtil.Instance.StartCoroutine(AutomaticComparisonRoutine(generation));
+            }
+            else
+                MainThreadUtil.Instance.StartCoroutine(BeginAfterOpen(generation));
+            Plugin.Log.LogInfo(automaticComparison
+                ? $"Inspection mode opened for automatic comparison: {automaticFirstPath} vs {automaticSecondPath}."
+                : "Inspection mode opened; preparing item choices.");
         }
 
         private static void TrackAction(Game::play.day.booth.Booth booth)
         {
             try
             {
+                if (hideInspectionModeAction)
+                {
+                    UnregisterAction();
+                    return;
+                }
+
                 if (ActionSuspension.IsSuspended || sessionActive || startBusy ||
                     booth?.day == null ||
                     !StartDayActionManager.CanRegisterDayActions(booth.day.id) ||
@@ -260,6 +295,176 @@ namespace PapersPleaseIntegration.Patches
                 StartDayActionManager.CanRegisterDayActions(booth.day.id) &&
                 !GiveBackActionManager.IsAwaitingNextTraveler &&
                 CanOpenInspectionUi(booth) && WebsocketConnection.Instance != null;
+        }
+
+        internal static bool CanStartComparison(Game::play.day.booth.Booth booth)
+        {
+            if (startBusy || ActionSuspension.IsSuspended ||
+                booth?.day == null ||
+                StartDayActionManager.CanRegisterDayActions(booth.day.id) == false ||
+                GiveBackActionManager.IsAwaitingNextTraveler ||
+                WebsocketConnection.Instance == null)
+                return false;
+
+            try
+            {
+                bool reuseTrackedSession = sessionActive &&
+                    activeBooth?.Pointer == booth.Pointer;
+                if (sessionActive && !reuseTrackedSession)
+                    return false;
+
+                // A newer Check discrepancy request replaces the active
+                // automatic routine, even while its UI is still opening.
+                if (automaticComparison && (reuseTrackedSession || !sessionActive))
+                    return true;
+
+                // A player may already have opened the native inspection UI.
+                // Reuse an idle session instead of trying to click a button which
+                // is no longer present. An active choice/decision window still
+                // belongs to the old inspection-mode flow and must finish first.
+                if (reuseTrackedSession)
+                {
+                    return booth.inspectUi?.get_open() == true &&
+                        !booth.inspectUi.disabled && !choiceBusy && !decisionActive &&
+                        (currentWindow == null ||
+                         currentWindow.CurrentState == ActionWindow.State.Ended);
+                }
+
+                if (booth.inspectUi?.get_open() == true)
+                    return booth.inspectUi.disabled == false;
+                return CanStart(booth) && InspectionNativeBridge.Bootstrap?.layout != null;
+            }
+            catch (Exception)
+            {
+                return false;
+            }
+        }
+
+        internal static void StartComparison(Game::play.day.booth.Booth booth,
+            string firstPath, string secondPath)
+        {
+            if (!CanStartComparison(booth) || string.IsNullOrWhiteSpace(firstPath) ||
+                string.IsNullOrWhiteSpace(secondPath) ||
+                string.Equals(firstPath, secondPath, StringComparison.OrdinalIgnoreCase))
+                return;
+
+            bool reuseTrackedSession = sessionActive;
+            if (automaticComparison && sessionActive)
+            {
+                Plugin.Log.LogInfo(
+                    $"Check discrepancy replacement requested: {automaticFirstPath} vs {automaticSecondPath} -> {firstPath} vs {secondPath}.");
+
+                // Invalidate the old routine before touching shared planner
+                // state. Its stale exits must not reset the new routine.
+                int generation = ++choiceGeneration;
+                InspectionNativeBridge.Reset();
+                ClearSelectedInspectables();
+                EndCurrentWindow();
+
+                bool usesRulebook = firstPath.StartsWith("Rules/", StringComparison.Ordinal) ||
+                    secondPath.StartsWith("Rules/", StringComparison.Ordinal);
+                if (rulebook != null && !usesRulebook)
+                    CloseRulebookAfterInspection(rulebook);
+                rulebook = usesRulebook ? InspectableCatalog.FindPaper(booth, "Rules") : null;
+                automaticFirstPath = firstPath;
+                automaticSecondPath = secondPath;
+                automaticRoutineRunning = true;
+                EnsureCoroutineHost();
+                MainThreadUtil.Instance.StartCoroutine(
+                    AutomaticComparisonRoutine(generation));
+                return;
+            }
+            if (automaticComparison)
+                Finish();
+
+            if (reuseTrackedSession && activeUi?.selectedInspectables != null &&
+                activeUi.selectedInspectables.length > 0)
+            {
+                // The native planner toggles selections. Starting it with an
+                // existing selection could deselect the player's first item.
+                Plugin.Log.LogWarning(
+                    "Check discrepancy requires an inspection session with no existing selections.");
+                return;
+            }
+
+            automaticComparison = true;
+            automaticFirstPath = firstPath;
+            automaticSecondPath = secondPath;
+            if (!reuseTrackedSession)
+                rulebook = null;
+            if (firstPath.StartsWith("Rules/", StringComparison.Ordinal) ||
+                secondPath.StartsWith("Rules/", StringComparison.Ordinal))
+                rulebook = InspectableCatalog.FindPaper(booth, "Rules");
+
+            Plugin.Log.LogInfo($"Check discrepancy requested: {firstPath} vs {secondPath}; rulebook={rulebook != null}; reuseSession={reuseTrackedSession}.");
+            try
+            {
+                if (reuseTrackedSession)
+                {
+                    int generation = ++choiceGeneration;
+                    EndCurrentWindow();
+                    EnsureCoroutineHost();
+                    automaticRoutineRunning = true;
+                    MainThreadUtil.Instance.StartCoroutine(
+                        AutomaticComparisonRoutine(generation));
+                    return;
+                }
+
+                if (booth.inspectUi?.get_open() == true)
+                {
+                    Begin(booth);
+                    return;
+                }
+                // Unlike the old Inspection mode action, the automatic
+                // planner must get the first input while the UI is closed.
+                // getNextInspectDrag opens inspection, exposes papers and
+                // turns pages before it clicks the requested fields.
+                StartAutomaticComparison(booth);
+            }
+            catch (Exception ex)
+            {
+                Plugin.Log.LogWarning($"Could not start automatic comparison: {ex.Message}");
+                ResetAutomaticRequest();
+            }
+        }
+
+        private static void StartAutomaticComparison(
+            Game::play.day.booth.Booth booth)
+        {
+            if (!CanStart(booth))
+            {
+                ResetAutomaticRequest();
+                return;
+            }
+
+            try
+            {
+                UnregisterAction();
+                activeBooth = booth;
+                activeUi = booth.inspectUi;
+                firstItem = null;
+                secondItem = null;
+                comparisonText = null;
+                sessionItems.Clear();
+                currentItems.Clear();
+                sessionActive = true;
+                choiceBusy = false;
+                decisionActive = false;
+                decisionBusy = false;
+                automaticRoutineRunning = true;
+                int generation = ++choiceGeneration;
+                EnsureCoroutineHost();
+                MainThreadUtil.Instance.StartCoroutine(
+                    AutomaticComparisonRoutine(generation));
+                Plugin.Log.LogInfo(
+                    $"Automatic comparison started before opening inspection: {automaticFirstPath} vs {automaticSecondPath}.");
+            }
+            catch (Exception ex)
+            {
+                automaticRoutineRunning = false;
+                Plugin.Log.LogWarning($"Could not start native comparison planner: {ex}");
+                ResetAutomaticRequest();
+            }
         }
 
         private static bool CanOpenInspectionUi(Game::play.day.booth.Booth booth)
@@ -445,6 +650,18 @@ namespace PapersPleaseIntegration.Patches
             if (clicked && !sessionActive && booth?.inspectUi != null &&
                 !booth.inspectUi.get_open())
                 NeuroContext.Support("Inspection mode could not be opened.");
+            if (automaticComparison && !sessionActive &&
+                booth?.inspectUi?.get_open() == true)
+            {
+                // Some native versions open the UI without invoking the
+                // inspectUi_onOpen callback used by the normal tracker.
+                Begin(booth);
+            }
+            else if (automaticComparison && !sessionActive &&
+                booth?.inspectUi?.get_open() != true)
+            {
+                ResetAutomaticRequest();
+            }
         }
 
         private static void ClickInspectOpenButton(Game::play.day.booth.InspectUi ui)
@@ -1103,6 +1320,237 @@ namespace PapersPleaseIntegration.Patches
             }
         }
 
+        private static IEnumerator AutomaticComparisonRoutine(int generation)
+        {
+            yield return new WaitForSecondsRealtime(0.25f);
+            if (!IsCurrent(generation))
+                yield break;
+
+            var env = InspectionNativeBridge.CreateEnv();
+            if (env == null)
+            {
+                FailAutomaticComparison("the native inspection planner is unavailable.");
+                yield break;
+            }
+
+            InspectionNativeBridge.Active = true;
+            // Game.update creates AutoInput from the real input rectangle on
+            // its next frame and then supplies the planner's input instead.
+            yield return null;
+            if (!IsCurrent(generation))
+                yield break;
+            if (InspectionNativeBridge.Input == null)
+            {
+                FailAutomaticComparison("the native inspection input could not be initialized.");
+                yield break;
+            }
+
+            var nativeBooth = env.get_booth();
+            if (nativeBooth != null)
+            {
+                activeBooth = nativeBooth;
+                activeUi = nativeBooth.inspectUi;
+            }
+
+            var pair = new Game::data.CorrelationPair(automaticFirstPath, automaticSecondPath);
+            Plugin.Log.LogInfo($"Check discrepancy pair: left={pair.left}; right={pair.right}; " +
+                $"firstVisible={HasVisibleInspectable(activeBooth, automaticFirstPath)}; " +
+                $"secondVisible={HasVisibleInspectable(activeBooth, automaticSecondPath)}.");
+            Game::test.auto.DeskItemDrag drag = null;
+            for (int step = 0; step < 120; step++)
+            {
+                if (!IsCurrent(generation))
+                    yield break;
+                nativeBooth = env.get_booth();
+                if (nativeBooth != null)
+                {
+                    activeBooth = nativeBooth;
+                    activeUi = nativeBooth.inspectUi;
+                }
+
+                // getNextInspectableClick can return a whole-document
+                // exposure drag when one of the requested papers is still
+                // docked. Let the high-level planner open inspection, expose
+                // that paper, and turn pages first. Only use the field-specific
+                // planner after both requested marks are actually visible.
+                bool firstVisible = HasVisibleInspectable(activeBooth, automaticFirstPath);
+                bool secondVisible = HasVisibleInspectable(activeBooth, automaticSecondPath);
+                bool bothFieldsVisible = firstVisible && secondVisible &&
+                    activeUi?.get_open() == true;
+                string planner = "document";
+                drag = bothFieldsVisible
+                    ? env.getNextInspectableClick(
+                        automaticFirstPath, automaticSecondPath, null)
+                    : null;
+                if (bothFieldsVisible && drag != null)
+                    planner = "field";
+                if (drag == null)
+                {
+                    drag = env.getNextInspectDrag(pair);
+                    planner = "document";
+                }
+                if (drag == null)
+                    break;
+
+                Plugin.Log.LogInfo(
+                    $"Check discrepancy native step {step} ({planner}): p0={drag.p0?.x},{drag.p0?.y}; " +
+                    $"p1={drag.p1?.x},{drag.p1?.y}; movement={drag.get_hasMovement()}; " +
+                    $"firstVisible={firstVisible}; secondVisible={secondVisible}; uiOpen={activeUi?.get_open()}.");
+                InspectionNativeBridge.Input.run(drag.toInputAction(0, null));
+                yield return null;
+
+                int frames = 0;
+                while (InspectionNativeBridge.Input != null &&
+                    InspectionNativeBridge.Input.get_running() && frames++ < 360)
+                {
+                    if (!IsCurrent(generation))
+                        yield break;
+                    yield return null;
+                }
+                if (!IsCurrent(generation))
+                    yield break;
+                if (InspectionNativeBridge.Input == null || InspectionNativeBridge.Input.get_running())
+                {
+                    FailAutomaticComparison("a native inspection drag timed out.");
+                    yield break;
+                }
+                yield return null;
+            }
+
+            if (!IsCurrent(generation))
+                yield break;
+            if (drag != null)
+            {
+                FailAutomaticComparison("the native planner could not select both requested fields.");
+                yield break;
+            }
+
+            nativeBooth = env.get_booth();
+            if (nativeBooth != null)
+            {
+                activeBooth = nativeBooth;
+                activeUi = nativeBooth.inspectUi;
+            }
+            for (int attempt = 0; attempt < 30 &&
+                (activeUi == null || activeUi.selectedInspectables == null ||
+                 activeUi.selectedInspectables.length < 2);
+                attempt++)
+                yield return null;
+            if (!IsCurrent(generation))
+                yield break;
+            if (activeUi == null ||
+                !SelectedRequestedPaths(activeUi, automaticFirstPath, automaticSecondPath))
+            {
+                FailAutomaticComparison("both requested fields were not highlighted.");
+                yield break;
+            }
+
+            var comparison = GetComparisonResult();
+            comparisonText = comparison.Text;
+            NeuroContext.Support($"Inspection result: [{automaticFirstPath}] vs " +
+                $"[{automaticSecondPath}]: {comparison.Text}");
+            Plugin.Log.LogInfo(
+                $"Check discrepancy completed: {automaticFirstPath} vs {automaticSecondPath}; " +
+                $"discrepancy={comparison.Discrepancy}; result={comparison.Text}");
+
+            // The new action reports the native comparison and closes the UI;
+            // it does not create another forced Interrogate/Do nothing window.
+            yield return new WaitForSecondsRealtime(1.0f);
+            if (IsCurrent(generation))
+                Finish();
+        }
+
+        private static bool HasVisibleInspectable(
+            Game::play.day.booth.Booth booth, string path)
+        {
+            try
+            {
+                var inspectables = booth?.getAllVisibleInspectables(null);
+                if (inspectables == null)
+                    return false;
+                for (int i = 0; i < inspectables.length; i++)
+                {
+                    var item = ((Il2CppObjectBase)inspectables[i])
+                        .Cast<Game::play.day.booth.Inspectable>();
+                    if (item?.selectable == true &&
+                        string.Equals(item.factPath, path, StringComparison.OrdinalIgnoreCase))
+                        return true;
+                }
+            }
+            catch (Exception)
+            {
+            }
+            return false;
+        }
+
+        private static void ClearSelectedInspectables()
+        {
+            try
+            {
+                var ui = activeUi;
+                var selected = ui?.selectedInspectables;
+                if (ui == null || selected == null)
+                    return;
+                var items = new List<Game::play.day.booth.Inspectable>();
+                for (int i = 0; i < selected.length; i++)
+                {
+                    var item = ((Il2CppObjectBase)selected[i])
+                        .Cast<Game::play.day.booth.Inspectable>();
+                    if (item != null)
+                        items.Add(item);
+                }
+                // selectInspectable toggles the native array, so iterate a
+                // snapshot rather than the array being modified.
+                foreach (var item in items)
+                {
+                    if (item.selectable)
+                        ui.selectInspectable(item);
+                }
+            }
+            catch (Exception ex)
+            {
+                Plugin.Log.LogWarning($"Could not clear previous inspection selections: {ex.Message}");
+            }
+        }
+
+        private static bool SelectedRequestedPaths(
+            Game::play.day.booth.InspectUi ui, string firstPath, string secondPath)
+        {
+            try
+            {
+                if (ui == null || ui.selectedInspectables == null ||
+                    ui.selectedInspectables.length < 2)
+                    return false;
+
+                var selected = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                var paths = ui.getSelectedInspectableFactPaths();
+                if (paths == null)
+                    return false;
+                for (int i = 0; i < paths.length; i++)
+                {
+                    string path = paths[i]?.ToString();
+                    if (!string.IsNullOrWhiteSpace(path))
+                        selected.Add(path);
+                }
+                return selected.Contains(firstPath) && selected.Contains(secondPath);
+            }
+            catch (Exception ex)
+            {
+                Plugin.Log.LogWarning($"Could not verify automatic inspection selections: {ex.Message}");
+                return false;
+            }
+        }
+
+        private static void FailAutomaticComparison(string reason)
+        {
+            Plugin.Log.LogWarning($"Check discrepancy failed: {reason}");
+            NeuroContext.Support($"Check discrepancy could not be completed: {reason}");
+            if (sessionActive)
+                Finish();
+            else
+                ResetAutomaticRequest();
+        }
+
         private static string GetExpirationResult()
         {
             var paths = activeUi.getSelectedInspectableFactPaths();
@@ -1144,6 +1592,15 @@ namespace PapersPleaseIntegration.Patches
             return sessionActive && generation == choiceGeneration;
         }
 
+        private static void ResetAutomaticRequest()
+        {
+            automaticRoutineRunning = false;
+            automaticComparison = false;
+            automaticFirstPath = null;
+            automaticSecondPath = null;
+            InspectionNativeBridge.Reset();
+        }
+
         private static void Finish()
         {
             var ui = activeUi;
@@ -1161,8 +1618,13 @@ namespace PapersPleaseIntegration.Patches
         private static void EndSession()
         {
             if (!sessionActive && currentWindow == null)
+            {
+                ResetAutomaticRequest();
                 return;
+            }
 
+            automaticRoutineRunning = false;
+            ResetAutomaticRequest();
             var rulebookToClose = rulebook;
             sessionActive = false;
             choiceBusy = false;

@@ -60,6 +60,10 @@ public class Plugin : BasePlugin
         Harmony.CreateAndPatchAll(typeof(Patches.TerroristAttackActionManager));
         Harmony.CreateAndPatchAll(typeof(Patches.DayEndMenuManager));
         Harmony.CreateAndPatchAll(typeof(Patches.InspectionModeManager));
+        Harmony.CreateAndPatchAll(typeof(Patches.InspectableActionManager));
+        Harmony.CreateAndPatchAll(typeof(Patches.InspectionBootstrapPatch));
+        Harmony.CreateAndPatchAll(typeof(Patches.InspectionGameInputPatch));
+        Harmony.CreateAndPatchAll(typeof(Patches.InspectionNoRoutePatch));
         Harmony.CreateAndPatchAll(typeof(Patches.RulebookActionManager));
         Harmony.CreateAndPatchAll(typeof(Patches.RulebookForceManager));
         Harmony.CreateAndPatchAll(typeof(Patches.StampActionManager));

@@ -41,6 +41,8 @@ namespace PapersPleaseIntegration.Patches
     internal static class RulebookActionManager
     {
         private static RulebookAction registeredAction;
+        // Temporary: hide the player action without removing its implementation.
+        private static bool hideCheckRulebookAction = true;
         private static int registeredDayId = -1;
         private static IntPtr registeredPaperPointer;
         private static bool busy;
@@ -54,6 +56,12 @@ namespace PapersPleaseIntegration.Patches
 
         private static void Track(Game::play.day.booth.Booth booth)
         {
+            if (hideCheckRulebookAction)
+            {
+                Unregister();
+                return;
+            }
+
             if (ActionSuspension.IsSuspended)
                 return;
 

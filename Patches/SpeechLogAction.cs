@@ -120,6 +120,7 @@ namespace PapersPleaseIntegration.Patches
             // Do not make this a traveller-document action or require a
             // traveller to be present before exposing it.
             if (ActionSuspension.IsSuspended || booth.day.id < 4 ||
+                !StartDayActionManager.CanRegisterDayActions(booth.day.id) ||
                 booth.introRevealTextEnt?.visible != false ||
                 FindPaper(booth, "Bulletin") == null)
             {
@@ -287,7 +288,9 @@ namespace PapersPleaseIntegration.Patches
         internal static bool CanInspect(Game::play.day.booth.Booth booth,
             Game::play.day.booth.Paper transcript)
         {
-            if (ActionSuspension.IsSuspended || busy || booth?.day?.id < 4 ||
+            if (ActionSuspension.IsSuspended || busy || booth?.day == null ||
+                booth.day.id < 4 ||
+                !StartDayActionManager.CanRegisterDayActions(booth.day.id) ||
                 transcript?.deskItem == null || WebsocketConnection.Instance == null)
                 return false;
 
@@ -358,8 +361,13 @@ namespace PapersPleaseIntegration.Patches
                 if (string.IsNullOrWhiteSpace(text))
                     text = "No speech recorded yet.";
 
-                Plugin.Log.LogInfo($"Inspect Speech Log: pageText={pageText ?? "<null>"}; recordedText={recordedText ?? "<null>"}; sent={text}");
-                NeuroContext.Support("Audio transcript:\n" + text);
+                string inspectableTags = InspectableCatalog.GetPaperInspectableTags(
+                    booth, transcript);
+                string result = "Audio transcript:\n" + text;
+                if (!string.IsNullOrWhiteSpace(inspectableTags))
+                    result += "\nInspectable tags: " + inspectableTags;
+                Plugin.Log.LogInfo($"Inspect Speech Log: pageText={pageText ?? "<null>"}; recordedText={recordedText ?? "<null>"}; sent={result}");
+                NeuroContext.Support(result);
             }
             finally
             {
