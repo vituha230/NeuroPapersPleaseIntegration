@@ -17,6 +17,8 @@ namespace PapersPleaseIntegration.Patches
         private static int lastSentPage = -1;
         private static bool running;
         private static bool completed;
+        private static bool rulesSent;
+        private static bool sequenceStarted;
         private static int generation;
         private static Game::play.day.border.Border activeBorder;
 
@@ -42,6 +44,8 @@ namespace PapersPleaseIntegration.Patches
                 lastSentPage = -1;
                 completed = false;
                 running = false;
+                rulesSent = false;
+                sequenceStarted = false;
                 generation++;
                 activeBorder = null;
                 StartDayActionManager.Reset();
@@ -50,18 +54,22 @@ namespace PapersPleaseIntegration.Patches
             }
 
             SendPageIfChanged(__instance, paper);
+            if (Plugin.no_inputs)
+                sequenceStarted = true;
             TryRegisterAfterManualStorage(__instance);
 
             if (Plugin.no_bulletin_check)
             {
                 completed = true;
                 running = false;
+                SendDayStartRules(__instance);
                 return;
             }
 
             if (Plugin.no_inputs || completed || running)
                 return;
 
+            sequenceStarted = true;
             running = true;
             int sequenceGeneration = ++generation;
             EnsureCoroutineHost();
@@ -88,13 +96,24 @@ namespace PapersPleaseIntegration.Patches
 
             if (Plugin.no_bulletin_check)
             {
+                SendDayStartRules(booth);
                 StartDayActionManager.Register(booth, activeBorder);
                 return;
             }
 
             if (activePaper.deskItem.placement == Game::data.DeskItemPlacement.MOUNT &&
                 activePaper.getNextPageIndex() < 0)
+            {
+                // In manual/no-input mode there is no coroutine to provide the
+                // normal completion callback. Do not fire on the initial page
+                // before an automatic sequence has had a chance to start.
+                if (sequenceStarted && !running)
+                {
+                    completed = true;
+                    SendDayStartRules(booth);
+                }
                 StartDayActionManager.Register(booth, activeBorder);
+            }
         }
 
         private static Game::play.day.booth.Paper FindBulletin(Game::play.day.booth.Booth booth)
@@ -117,6 +136,23 @@ namespace PapersPleaseIntegration.Patches
             return null;
         }
 
+        private static void SendDayStartRules(Game::play.day.booth.Booth booth)
+        {
+            if (rulesSent || booth?.day == null)
+                return;
+
+            rulesSent = true;
+            try
+            {
+                InspectableCatalog.SendRules(booth,
+                    appendCheckRulesHint: true, silent: true);
+            }
+            catch (Exception ex)
+            {
+                Plugin.Log.LogWarning($"Day-start rules context failed: {ex.Message}");
+            }
+        }
+
         private static void SendPageIfChanged(Game::play.day.booth.Booth booth,
             Game::play.day.booth.Paper paper)
         {
@@ -135,6 +171,7 @@ namespace PapersPleaseIntegration.Patches
             {
                 completed = true;
                 running = false;
+                SendDayStartRules(booth);
                 StartDayActionManager.Register(booth, activeBorder);
                 yield break;
             }
@@ -256,6 +293,7 @@ namespace PapersPleaseIntegration.Patches
 
             completed = true;
             running = false;
+            SendDayStartRules(booth);
             StartDayActionManager.Register(booth, activeBorder);
         }
 

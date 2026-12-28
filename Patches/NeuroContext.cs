@@ -269,13 +269,20 @@ namespace PapersPleaseIntegration.Patches
 
             if (isPassport)
             {
+                // Use the catalog alias even when the native visible-field
+                // list already exposed the proxied country mark.
+                parts.RemoveAll(part => part?.StartsWith(
+                    $"[{InspectableCatalog.PassportCountryPath}]",
+                    StringComparison.OrdinalIgnoreCase) == true);
+
                 string country = paper.def?.nation;
                 if (string.IsNullOrWhiteSpace(country))
                     country = env?.traveler?.nationality;
                 if (string.IsNullOrWhiteSpace(country))
                     country = booth.travelerEnt?.traveler?.nationality;
                 if (!string.IsNullOrWhiteSpace(country))
-                    parts.Insert(0, $"Country: {country}");
+                    parts.Insert(0, InspectableCatalog.FormatContext(
+                        InspectableCatalog.PassportCountryPath, country));
             }
 
             if (parts.Count == 0 && isBrothelHelp)

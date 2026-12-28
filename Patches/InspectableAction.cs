@@ -51,6 +51,9 @@ namespace PapersPleaseIntegration.Patches
                 ["validOn"] = "UseDate"
             };
 
+        internal const string PassportCountryPath = "Passport/Country";
+        private const string PassportCountryTargetPath = "Passport/Passport";
+
         internal static Game::play.day.booth.Paper FindPaper(
             Game::play.day.booth.Booth booth, string id)
         {
@@ -119,7 +122,7 @@ namespace PapersPleaseIntegration.Patches
                 Plugin.Log.LogWarning($"Could not create paper navigation for {paperId}: {ex.Message}");
             }
 
-            var seen = new HashSet<string>(StringComparer.Ordinal);
+            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             for (int pageIndex = 0; pageIndex < paper.def.pages.length; pageIndex++)
             {
                 try
@@ -214,7 +217,86 @@ namespace PapersPleaseIntegration.Patches
                     Plugin.Log.LogWarning($"Could not read paper page {paperId}/{pageIndex}: {ex.Message}");
                 }
             }
+
+            AddPassportCountryAlias(booth, paper, env, paperId, fields, seen);
             return fields;
+        }
+
+        private static void AddPassportCountryAlias(
+            Game::play.day.booth.Booth booth,
+            Game::play.day.booth.Paper paper,
+            Game::play.day.BoothEnv env,
+            string paperId,
+            List<InspectableField> fields,
+            HashSet<string> seen)
+        {
+            if (!string.Equals(paper?.def?.id, "Passport", StringComparison.OrdinalIgnoreCase) ||
+                string.IsNullOrWhiteSpace(paperId))
+                return;
+
+            // The native country mark is proxied through the whole passport
+            // inspectable. Expose a catalog-level alias without changing the
+            // native UI array, then resolve it to that native target on use.
+            string path = $"{paperId}/Country";
+            if (!seen.Add(path))
+                return;
+
+            string country = paper.def?.nation;
+            if (string.IsNullOrWhiteSpace(country))
+                country = env?.traveler?.nationality;
+            if (string.IsNullOrWhiteSpace(country))
+                country = booth.travelerEnt?.traveler?.nationality;
+            if (string.IsNullOrWhiteSpace(country))
+            {
+                try
+                {
+                    var value = env?.facts?.getValue("Traveler/Nationality");
+                    country = value?.localizedText;
+                    if (string.IsNullOrWhiteSpace(country))
+                        country = value?.text;
+                }
+                catch (Exception ex)
+                {
+                    Plugin.Log.LogWarning($"Could not read passport country alias: {ex.Message}");
+                }
+            }
+
+            fields.Add(new InspectableField(path, OneLine(country), "passport", -1));
+        }
+
+        private static bool TryResolvePassportCountryAlias(
+            Game::play.day.booth.Booth booth,
+            string requested,
+            out string target)
+        {
+            target = null;
+            string normalized = NormalizeRequestedPath(requested);
+            if (string.IsNullOrWhiteSpace(normalized))
+                return false;
+
+            int slash = normalized.IndexOf('/');
+            if (slash <= 0 || slash != normalized.LastIndexOf('/'))
+                return false;
+
+            string root = normalized.Substring(0, slash);
+            string field = normalized.Substring(slash + 1);
+            bool isPassportRoot = string.Equals(root, "Passport", StringComparison.OrdinalIgnoreCase) ||
+                (root.StartsWith("Passport_", StringComparison.OrdinalIgnoreCase) &&
+                 root.Length > "Passport_".Length &&
+                 root.Substring("Passport_".Length).All(char.IsDigit));
+            if (!isPassportRoot ||
+                !string.Equals(field, "Country", StringComparison.OrdinalIgnoreCase))
+                return false;
+
+            // The missing-document check runs before path resolution. Return
+            // null here as well if this alias is requested without its paper.
+            if (FindPaper(booth, root) == null)
+                return true;
+
+            target = string.Equals(root, "Passport", StringComparison.OrdinalIgnoreCase)
+                ? PassportCountryTargetPath
+                : $"{root}/Passport";
+            return true;
         }
 
         internal static List<InspectableField> GetRulebookFields(
@@ -421,6 +503,10 @@ namespace PapersPleaseIntegration.Patches
             string requested = NormalizeRequestedPath(name);
             if (string.IsNullOrWhiteSpace(requested))
                 return null;
+
+            if (TryResolvePassportCountryAlias(booth, requested, out string aliasTarget))
+                return aliasTarget;
+
             var paths = GetAllPaths(booth);
             var exact = paths.FirstOrDefault(path =>
                 string.Equals(NormalizeRequestedPath(path), requested, StringComparison.OrdinalIgnoreCase));
@@ -549,23 +635,33 @@ namespace PapersPleaseIntegration.Patches
                 : $"[{path}] {text}";
         }
 
-        internal static void SendRules(Game::play.day.booth.Booth booth)
+        internal static void SendRules(
+            Game::play.day.booth.Booth booth,
+            bool appendCheckRulesHint = false,
+            bool silent = true)
         {
             var fields = GetRulebookFields(booth)
                 .Where(ShouldShowRulebookField)
                 .ToList();
+            string message;
             if (fields.Count == 0)
             {
-                NeuroContext.Support("No inspectable rulebook fields are currently available.");
-                return;
+                message = "No inspectable rulebook fields are currently available.";
+            }
+            else
+            {
+                var lines = fields.Select(field =>
+                    $"[{field.Path}] {FormatRulebookValue(field)}");
+                message = "Rules in effect today (inspectable fields):\n" +
+                    string.Join("\n", lines);
             }
 
-            var lines = fields.Select(field =>
-                $"[{field.Path}] {FormatRulebookValue(field)}");
-            string message = "Rules in effect today (inspectable fields):\n" +
-                string.Join("\n", lines);
-            Plugin.Log.LogInfo($"check rules: sending {fields.Count} visible native inspectable rulebook fields without opening the book.");
-            NeuroContext.Support(message);
+            if (appendCheckRulesHint)
+                message += "\nUse check_rules to check the rules again";
+
+            string source = appendCheckRulesHint ? "day-start rules" : "check rules";
+            Plugin.Log.LogInfo($"{source}: sending {fields.Count} visible native inspectable rulebook fields without opening the book.");
+            NeuroContext.Support(message, silent: silent);
         }
 
         private static bool ShouldShowRulebookField(InspectableField field)
@@ -727,21 +823,33 @@ namespace PapersPleaseIntegration.Patches
             "Inspectables that are always available (Counter group): " +
             InspectableCatalog.CounterInspectableTags;
 
-        protected override JsonSchema Schema => new JsonSchema
+        protected override JsonSchema Schema
         {
-            Type = JsonSchemaType.Object,
-            Required = new List<string> { "first", "second" },
-            Properties = new Dictionary<string, JsonSchema>
+            get
             {
-                // Do not use QJS.Enum here. The catalog depends on which papers
-                // and pages are currently visible, so it can omit valid document
-                // fields and prevent the player from entering them. Validation
-                // below still requires both paths to exist as native facts or
-                // inspectables.
-                ["first"] = QJS.Type(JsonSchemaType.String),
-                ["second"] = QJS.Type(JsonSchemaType.String)
+                // The default remains a plain string so valid fields omitted
+                // from a temporarily visible catalog can still be typed. The
+                // debug flag opts into the complete current catalog as enums.
+                JsonSchema pathSchema = QJS.Type(JsonSchemaType.String);
+                if (Plugin.debug_check_discrepancy_enum_schema)
+                {
+                    var paths = InspectableCatalog.GetAllPaths(booth);
+                    if (paths.Count > 0)
+                        pathSchema = QJS.Enum(paths);
+                }
+
+                return new JsonSchema
+                {
+                    Type = JsonSchemaType.Object,
+                    Required = new List<string> { "first", "second" },
+                    Properties = new Dictionary<string, JsonSchema>
+                    {
+                        ["first"] = pathSchema,
+                        ["second"] = pathSchema
+                    }
+                };
             }
-        };
+        }
 
         private static string GetArgument(ActionJData actionData, params string[] names)
         {
