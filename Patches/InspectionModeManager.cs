@@ -1209,21 +1209,12 @@ namespace PapersPleaseIntegration.Patches
         {
             if (!sessionActive || !decisionActive || decisionBusy || activeUi == null)
                 return false;
-            if (decision == "Do nothing")
-                return true;
-            if (decision != "Interrogate")
-                return false;
 
-            try
-            {
-                return activeUi.get_isInterrogateButtonVisible() &&
-                    activeUi.interrogateButton != null &&
-                    activeUi.interrogateButton.enabled;
-            }
-            catch (Exception)
-            {
-                return false;
-            }
+            // The native Interrogate button can appear a frame or two after
+            // the forced choice is sent. Accept the decision now and let
+            // InterrogateAfterChoice wait for that button instead of rejecting
+            // a valid player choice because Neuro replied too quickly.
+            return decision == "Do nothing" || decision == "Interrogate";
         }
 
         internal static void Decide(string decision)
@@ -1251,22 +1242,54 @@ namespace PapersPleaseIntegration.Patches
         private static IEnumerator InterrogateAfterChoice(int generation)
         {
             yield return new WaitForSecondsRealtime(0.5f);
+
+            Game::play.day.booth.InterrogateButton button = null;
+            bool interrogateReady = false;
+
+            // The forced action can be answered before the native overlay has
+            // rendered its Interrogate button. Keep the accepted decision busy
+            // while waiting for the button instead of rejecting the choice or
+            // immediately opening another force.
+            for (int attempt = 0; attempt < 30; attempt++)
+            {
+                if (!IsCurrent(generation))
+                    yield break;
+
+                try
+                {
+                    var ui = activeUi;
+                    button = ui?.interrogateButton;
+                    if (button != null &&
+                        ui.get_isInterrogateButtonVisible() &&
+                        button.enabled)
+                    {
+                        interrogateReady = true;
+                        break;
+                    }
+                }
+                catch (Exception ex)
+                {
+                    Plugin.Log.LogWarning($"Inspection interrogation button is not ready: {ex.Message}");
+                }
+
+                yield return new WaitForSecondsRealtime(0.1f);
+            }
+
             if (!IsCurrent(generation))
                 yield break;
 
+            if (!interrogateReady)
+            {
+                Plugin.Log.LogWarning(
+                    "Inspection interrogation button did not become available; restoring the decision force.");
+                decisionActive = false;
+                decisionBusy = false;
+                CreateDecisionForce(comparisonText);
+                yield break;
+            }
+
             try
             {
-                var ui = activeUi;
-                var button = ui.interrogateButton;
-                if (button == null || !ui.get_isInterrogateButtonVisible())
-                {
-                    Plugin.Log.LogWarning("Inspection interrogation button is no longer visible.");
-                    decisionActive = false;
-                    decisionBusy = false;
-                    CreateDecisionForce(comparisonText);
-                    yield break;
-                }
-
                 // Drive the actual native INTERROGATE button so its click
                 // side effects and traveller-explanation callback both run.
                 ClickInterrogateButton(button);
