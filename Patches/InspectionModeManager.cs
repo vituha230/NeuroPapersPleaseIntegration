@@ -1145,9 +1145,19 @@ namespace PapersPleaseIntegration.Patches
 
         private static void CreateDecisionForce(string result)
         {
-            if (!sessionActive || activeUi == null || firstItem == null ||
-                secondItem == null || decisionActive)
+            if (!sessionActive || activeUi == null || decisionActive)
                 return;
+
+            string firstName = automaticComparison
+                ? FriendlyItemName(automaticFirstPath)
+                : firstItem?.Name;
+            string secondName = automaticComparison
+                ? FriendlyItemName(automaticSecondPath)
+                : secondItem?.Name;
+            if (string.IsNullOrWhiteSpace(firstName) ||
+                string.IsNullOrWhiteSpace(secondName))
+                return;
+
             if (currentWindow != null &&
                 currentWindow.CurrentState != ActionWindow.State.Ended)
             {
@@ -1174,7 +1184,7 @@ namespace PapersPleaseIntegration.Patches
                 currentWindow = ActionWindow.Create(windowHost);
                 currentWindow.AddAction(new InspectionDecisionAction("Interrogate"));
                 currentWindow.AddAction(new InspectionDecisionAction("Do nothing"));
-                string message = $"Discrepancy detected when you compared {firstItem.Name} and {secondItem.Name}. What will you do?";
+                string message = $"Discrepancy detected when you compared {firstName} and {secondName}. What will you do?";
                 currentWindow.SetForce(() => false, message, result, true,
                     ActionsForce.Priority.High);
                 currentWindow.Register();
@@ -1467,8 +1477,14 @@ namespace PapersPleaseIntegration.Patches
                 $"Check discrepancy completed: {automaticFirstPath} vs {automaticSecondPath}; " +
                 $"discrepancy={comparison.Discrepancy}; result={comparison.Text}");
 
-            // The new action reports the native comparison and closes the UI;
-            // it does not create another forced Interrogate/Do nothing window.
+            if (comparison.Discrepancy)
+            {
+                // Automatic checks must offer the same decision as manual
+                // inspection instead of silently closing a discrepancy.
+                CreateDecisionForce(comparison.Text);
+                yield break;
+            }
+
             yield return new WaitForSecondsRealtime(1.0f);
             if (IsCurrent(generation))
                 Finish();

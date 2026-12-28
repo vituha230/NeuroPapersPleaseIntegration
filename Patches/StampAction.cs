@@ -50,7 +50,7 @@ namespace PapersPleaseIntegration.Patches
 
                 string description = "Stamp the visa document as denied";
                 if (booth?.day != null && booth.day.id >= 18)
-                    description += ". Current day rules require you to stamp reason for denial if entry is denied";
+                    description += ". Current day rules require you to stamp reason for denial if entry is denied (use check_discrepancy action)";
                 return description;
             }
         }

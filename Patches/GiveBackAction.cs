@@ -148,7 +148,8 @@ namespace PapersPleaseIntegration.Patches
             string context = walkContextApproved
                 ? speaker + " walks through"
                 : speaker + " walks away";
-            NeuroContext.Support(context);
+            // Denied departures must wake Neuro; approved walk-throughs stay silent.
+            NeuroContext.Support(context, silent: walkContextApproved);
             Plugin.Log.LogInfo(
                 $"Traveller leave context: {context}; approval={(walkContextApproved ? "approved" : "denied")}; " +
                 $"nativeLeaveDirection={walkContextLeaveDirection}; travelerPointer={walkContextTravelerPointer}.");
@@ -692,7 +693,7 @@ namespace PapersPleaseIntegration.Patches
             trackedTravelerHasDocuments = true;
             string speaker = SpeechContextPatch.GetDepartureSpeakerName(booth);
             string context = speaker + " walks away";
-            NeuroContext.Support(context);
+            NeuroContext.Support(context, false);
             Plugin.Log.LogInfo(
                 $"No-document traveller leave context: {context}; nativeLeaveDirection={leaveDirection}.");
 
