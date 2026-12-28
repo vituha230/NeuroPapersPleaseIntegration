@@ -1119,7 +1119,8 @@ namespace PapersPleaseIntegration.Patches
             "For example: first=Booth/Clock, second=Passport/ExpirationDate.\n" +
             "Transcript choices are labeled by speech position and fact, such as Transcript / Speech0 (speech purpose).\n" +
             "Inspectables that are always available (Counter group): " +
-            InspectableCatalog.CounterInspectableTags;
+            InspectableCatalog.CounterInspectableTags +
+            "\n(you can use check_rules action to get correct rules labels to match)";
 
         protected override JsonSchema Schema
         {
