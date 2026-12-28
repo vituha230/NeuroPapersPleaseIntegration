@@ -144,7 +144,7 @@ namespace PapersPleaseIntegration.Patches
     {
         private static ActionWindow currentWindow;
         private static InspectionModeAction registeredAction;
-        // Temporary: hide the old player action; automatic Check discrepancy
+        // Temporary: hide the old player action; automatic Match discrepancy
         // continues to use the native inspection planner directly.
         private static bool hideInspectionModeAction = true;
         private static int registeredDayId = -1;
@@ -317,7 +317,7 @@ namespace PapersPleaseIntegration.Patches
                 if (sessionActive && !reuseTrackedSession)
                     return false;
 
-                // A newer Check discrepancy request replaces the active
+                // A newer Match discrepancy request replaces the active
                 // automatic routine, even while its UI is still opening.
                 if (automaticComparison && (reuseTrackedSession || !sessionActive))
                     return true;
@@ -356,7 +356,7 @@ namespace PapersPleaseIntegration.Patches
             if (automaticComparison && sessionActive)
             {
                 Plugin.Log.LogInfo(
-                    $"Check discrepancy replacement requested: {automaticFirstPath} vs {automaticSecondPath} -> {firstPath} vs {secondPath}.");
+                    $"Match discrepancy replacement requested: {automaticFirstPath} vs {automaticSecondPath} -> {firstPath} vs {secondPath}.");
 
                 // Invalidate the old routine before touching shared planner
                 // state. Its stale exits must not reset the new routine.
@@ -388,7 +388,7 @@ namespace PapersPleaseIntegration.Patches
                 // The native planner toggles selections. Starting it with an
                 // existing selection could deselect the player's first item.
                 Plugin.Log.LogWarning(
-                    "Check discrepancy requires an inspection session with no existing selections.");
+                    "Match discrepancy requires an inspection session with no existing selections.");
                 return;
             }
 
@@ -401,7 +401,7 @@ namespace PapersPleaseIntegration.Patches
                 secondPath.StartsWith("Rules/", StringComparison.Ordinal))
                 rulebook = InspectableCatalog.FindPaper(booth, "Rules");
 
-            Plugin.Log.LogInfo($"Check discrepancy requested: {firstPath} vs {secondPath}; rulebook={rulebook != null}; reuseSession={reuseTrackedSession}.");
+            Plugin.Log.LogInfo($"Match discrepancy requested: {firstPath} vs {secondPath}; rulebook={rulebook != null}; reuseSession={reuseTrackedSession}.");
             try
             {
                 if (reuseTrackedSession)
@@ -1396,7 +1396,7 @@ namespace PapersPleaseIntegration.Patches
             }
 
             var pair = new Game::data.CorrelationPair(automaticFirstPath, automaticSecondPath);
-            Plugin.Log.LogInfo($"Check discrepancy pair: left={pair.left}; right={pair.right}; " +
+            Plugin.Log.LogInfo($"Match discrepancy pair: left={pair.left}; right={pair.right}; " +
                 $"firstVisible={HasVisibleInspectable(activeBooth, automaticFirstPath)}; " +
                 $"secondVisible={HasVisibleInspectable(activeBooth, automaticSecondPath)}.");
             // The game's high-level inspection planner owns opening the UI,
@@ -1493,7 +1493,7 @@ namespace PapersPleaseIntegration.Patches
                 }
 
                 Plugin.Log.LogInfo(
-                    $"Check discrepancy native step {step} ({planner}): p0={drag.p0?.x},{drag.p0?.y}; " +
+                    $"Match discrepancy native step {step} ({planner}): p0={drag.p0?.x},{drag.p0?.y}; " +
                     $"p1={drag.p1?.x},{drag.p1?.y}; movement={drag.get_hasMovement()}; " +
                     $"firstVisible={firstVisible}; secondVisible={secondVisible}; uiOpen={activeUi?.get_open()}.");
                 while (IsCurrent(generation) && InspectionNativeBridge.IsModActionBusy)
@@ -1554,7 +1554,7 @@ namespace PapersPleaseIntegration.Patches
             NeuroContext.Support($"Inspection result: [{automaticFirstPath}] vs " +
                 $"[{automaticSecondPath}]: {comparison.Text}");
             Plugin.Log.LogInfo(
-                $"Check discrepancy completed: {automaticFirstPath} vs {automaticSecondPath}; " +
+                $"Match discrepancy completed: {automaticFirstPath} vs {automaticSecondPath}; " +
                 $"discrepancy={comparison.Discrepancy}; result={comparison.Text}");
 
             if (comparison.Discrepancy)
@@ -1653,8 +1653,8 @@ namespace PapersPleaseIntegration.Patches
 
         private static void FailAutomaticComparison(string reason)
         {
-            Plugin.Log.LogWarning($"Check discrepancy failed: {reason}");
-            NeuroContext.Support($"Check discrepancy could not be completed: {reason}");
+            Plugin.Log.LogWarning($"Match discrepancy failed: {reason}");
+            NeuroContext.Support($"Match discrepancy could not be completed: {reason}");
             if (sessionActive)
                 Finish();
             else

@@ -44,13 +44,13 @@ namespace PapersPleaseIntegration.Patches
             get
             {
                 if (reason)
-                    return "Stamp the visa document with a reason for denial (use check_discrepancy action to find discrepancies before use)";
+                    return "Stamp the visa document with a reason for denial (use match_discrepancy action to find discrepancies before use)";
                 if (Approved)
                     return "Stamp the visa document as approved";
 
                 string description = "Stamp the visa document as denied";
                 if (booth?.day != null && booth.day.id >= 18)
-                    description += ". Current day rules require you to stamp reason for denial if entry is denied (use reason_for_denial action)";
+                    description += ". Current day rules require you to stamp reason for denial if entry is denied (use stamp_reason_for_denial action)";
                 return description;
             }
         }
@@ -59,7 +59,7 @@ namespace PapersPleaseIntegration.Patches
         protected override ExecutionResult Validate(ActionJData actionData)
         {
             if (reason && !StampActionManager.CanUseReasonStamp(booth, paper))
-                return ExecutionResult.Failure("Cannot give reason for denial yet. Need to match discrepancies first (use check_discrepancy action)");
+                return ExecutionResult.Failure("Cannot give reason for denial yet. Need to match discrepancies first (use match_discrepancy action)");
             if (DocumentActionManager.IsDragInProgress || DocumentActionManager.IsInspectionBusy ||
                 GiveBackActionManager.IsBusy)
                 return ExecutionResult.Failure("Another document action is still in progress, wait a little");
@@ -79,7 +79,7 @@ namespace PapersPleaseIntegration.Patches
                 HasOtherVisaDocument(booth, paper))
                 friendlyName = "visa (" + (paper.idWithIndex ?? paper.def?.id ?? "Pezpert") + ")";
             if (reason)
-                return "Reason for denial" +
+                return "Stamp reason for denial" +
                     (string.Equals(friendlyName, "visa", StringComparison.Ordinal)
                         ? string.Empty : " " + friendlyName);
             return (approved ? "Approve " : "Deny ") + friendlyName;
@@ -679,7 +679,7 @@ namespace PapersPleaseIntegration.Patches
             }
 
             NeuroContext.Support("Reason for denial stamped");
-            Plugin.Log.LogInfo($"{paper.def?.id}: reason for denial action completed.");
+            Plugin.Log.LogInfo($"{paper.def?.id}: stamp reason for denial action completed.");
         }
 
         private static IEnumerator RunStampDrag(StampProcess process,

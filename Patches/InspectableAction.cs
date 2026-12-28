@@ -32,6 +32,23 @@ namespace PapersPleaseIntegration.Patches
     }
 
     /// <summary>
+    /// A value accepted by match_discrepancy and the native path it resolves
+    /// to. Most options use the native path as both values; transcript options
+    /// use a player-facing label instead of a synthetic Transcript/SpeechN path.
+    /// </summary>
+    internal sealed class DiscrepancyOption
+    {
+        public DiscrepancyOption(string path, string label)
+        {
+            Path = path;
+            Label = label;
+        }
+
+        public string Path { get; }
+        public string Label { get; }
+    }
+
+    /// <summary>
     /// Reads inspectable names from native paper definitions. This does not
     /// require a paper (or the rulebook) to be opened first.
     /// </summary>
@@ -165,31 +182,65 @@ namespace PapersPleaseIntegration.Patches
                             if (string.IsNullOrWhiteSpace(target))
                                 continue;
 
+                            string transcriptPath = null;
+                            bool isTranscript = string.Equals(paper.def?.id, "Transcript",
+                                StringComparison.OrdinalIgnoreCase);
+                            if (isTranscript)
+                            {
+                                // Transcript marks are named Speech0, Speech1, ...
+                                // in PaperDef, but those are positions rather than
+                                // selectable fact paths. Ask the native environment
+                                // for the actual Speech/... or Traveler/... path.
+                                string transcriptMark = !string.IsNullOrWhiteSpace(factId)
+                                    ? factId : target;
+                                try
+                                {
+                                    transcriptPath = env.getTranscriptFactPath(transcriptMark);
+                                    if (!IsTranscriptFactPath(transcriptPath) &&
+                                        !string.Equals(transcriptMark, target, StringComparison.Ordinal))
+                                        transcriptPath = env.getTranscriptFactPath(target);
+                                }
+                                catch (Exception ex)
+                                {
+                                    Plugin.Log.LogWarning($"Could not resolve transcript mark {transcriptMark}: {ex.Message}");
+                                }
+                            }
+
                             string remappedTarget = env.getRemappedFactId(target);
-                            string path = $"{paperId}/{remappedTarget}";
+                            bool hasTranscriptPath = IsTranscriptFactPath(transcriptPath);
+                            string path = hasTranscriptPath
+                                ? transcriptPath
+                                : $"{paperId}/{remappedTarget}";
                             if (!seen.Add(path))
                                 continue;
 
                             string valueFact = factId;
                             if (string.IsNullOrWhiteSpace(valueFact))
                                 valueFact = target;
-                            string remappedValueFact = env.getRemappedFactId(valueFact);
                             string value = null;
-                            try
+                            if (hasTranscriptPath)
                             {
-                                value = env.getLocalizedText(paperId, remappedValueFact);
+                                value = GetFactValueText(env, transcriptPath);
                             }
-                            catch (Exception)
+                            else
                             {
-                            }
+                                string remappedValueFact = env.getRemappedFactId(valueFact);
+                                try
+                                {
+                                    value = env.getLocalizedText(paperId, remappedValueFact);
+                                }
+                                catch (Exception)
+                                {
+                                }
 
-                            if (string.IsNullOrWhiteSpace(value))
-                            {
-                                var factValue = env.facts.getValue($"{paperId}/{remappedValueFact}");
-                                value = env.facts.getValueLocalizedText(
-                                    $"{paperId}/{remappedValueFact}", factValue?.text);
                                 if (string.IsNullOrWhiteSpace(value))
-                                    value = factValue?.localizedText ?? factValue?.text;
+                                {
+                                    var factValue = env.facts.getValue($"{paperId}/{remappedValueFact}");
+                                    value = env.facts.getValueLocalizedText(
+                                        $"{paperId}/{remappedValueFact}", factValue?.text);
+                                    if (string.IsNullOrWhiteSpace(value))
+                                        value = factValue?.localizedText ?? factValue?.text;
+                                }
                             }
 
                             if (string.IsNullOrWhiteSpace(value) &&
@@ -374,6 +425,201 @@ namespace PapersPleaseIntegration.Patches
             return paths.OrderBy(path => path, StringComparer.Ordinal).ToList();
         }
 
+        private static string GetFactValueText(
+            Game::play.day.BoothEnv env, string path)
+        {
+            if (env == null || string.IsNullOrWhiteSpace(path))
+                return null;
+            try
+            {
+                string value = env.getFactValueText(path, string.Empty);
+                if (!string.IsNullOrWhiteSpace(value))
+                    return OneLine(value);
+            }
+            catch (Exception)
+            {
+            }
+            try
+            {
+                var factValue = env.facts?.getValue(path);
+                string value = env.facts?.getValueLocalizedText(path, factValue?.text);
+                if (string.IsNullOrWhiteSpace(value))
+                    value = factValue?.localizedText ?? factValue?.text;
+                return OneLine(value);
+            }
+            catch (Exception)
+            {
+                return null;
+            }
+        }
+
+        private static bool IsTranscriptFactPath(string path)
+        {
+            if (string.IsNullOrWhiteSpace(path))
+                return false;
+            int slash = path.IndexOf('/');
+            if (slash <= 0 || slash == path.Length - 1)
+                return false;
+            string root = path.Substring(0, slash);
+            return string.Equals(root, "Speech", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(root, "Traveler", StringComparison.OrdinalIgnoreCase);
+        }
+
+        private static bool ShouldIncludeDiscrepancyPath(string path)
+        {
+            if (string.IsNullOrWhiteSpace(path))
+                return false;
+            path = path.Replace('\\', '/');
+            int slash = path.IndexOf('/');
+            string root = slash < 0 ? path : path.Substring(0, slash);
+            string field = slash < 0 ? string.Empty : path.Substring(slash + 1);
+
+            // Only the three criminal bulletin photographs are useful here.
+            if (string.Equals(root, "Bulletin", StringComparison.OrdinalIgnoreCase))
+                return string.Equals(path, "Bulletin/Criminal0", StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(path, "Bulletin/Criminal1", StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(path, "Bulletin/Criminal2", StringComparison.OrdinalIgnoreCase);
+
+            // Plaques, the Arskickers paper, and key items are not traveller
+            // documents or rules that need to be compared.
+            if (root.StartsWith("Plaque", StringComparison.OrdinalIgnoreCase) ||
+                root.StartsWith("Arskickers", StringComparison.OrdinalIgnoreCase) ||
+                root.StartsWith("Key", StringComparison.OrdinalIgnoreCase))
+                return false;
+
+            // Keep actual rules, but not the raw book or upgrade/navigation
+            // marks. Both singular and plural native roots occur in saves.
+            if (string.Equals(path, "Rules", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(path, "Rule", StringComparison.OrdinalIgnoreCase))
+                return false;
+            if ((string.Equals(root, "Rules", StringComparison.OrdinalIgnoreCase) ||
+                 string.Equals(root, "Rule", StringComparison.OrdinalIgnoreCase)) &&
+                field.StartsWith("Upgrade", StringComparison.OrdinalIgnoreCase))
+                return false;
+
+            // Transcript entries are added below with friendly labels. Do not
+            // expose synthetic Transcript/SpeechN paths or raw speech facts.
+            if (string.Equals(root, "Transcript", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(root, "Speech", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(root, "Traveler", StringComparison.OrdinalIgnoreCase))
+                return false;
+            return true;
+        }
+
+        private static bool TryGetTranscriptPosition(string path, out int index)
+        {
+            index = -1;
+            if (string.IsNullOrWhiteSpace(path))
+                return false;
+            int slash = path.IndexOf('/');
+            if (slash <= 0 ||
+                !string.Equals(path.Substring(0, slash), "Transcript",
+                    StringComparison.OrdinalIgnoreCase))
+                return false;
+            string field = path.Substring(slash + 1);
+            if (!field.StartsWith("Speech", StringComparison.OrdinalIgnoreCase))
+                return false;
+            string number = field.Substring("Speech".Length);
+            return number.Length > 0 && number.All(char.IsDigit) &&
+                int.TryParse(number, out index) && index >= 0;
+        }
+
+        private static string FriendlyFieldName(string field)
+        {
+            switch (field?.ToLowerInvariant())
+            {
+                case "name": return "name";
+                case "purpose": return "purpose";
+                case "duration": return "duration";
+                case "idnumber": return "ID number";
+                case "birthdate": return "date of birth";
+                case "expirationdate": return "expiration date";
+                case "issuingcity": return "issuing city";
+                case "usedate": return "valid on";
+            }
+
+            var chars = new List<char>();
+            for (int i = 0; i < (field?.Length ?? 0); i++)
+            {
+                char c = field[i];
+                if (i > 0 && char.IsUpper(c) &&
+                    (char.IsLower(field[i - 1]) || char.IsDigit(field[i - 1])) &&
+                    chars.Count > 0 && chars[chars.Count - 1] != ' ')
+                    chars.Add(' ');
+                chars.Add(c);
+            }
+            return new string(chars.ToArray()).ToLowerInvariant();
+        }
+
+        private static string TranscriptOptionLabel(int index, string path)
+        {
+            int slash = path.LastIndexOf('/');
+            string root = slash < 0 ? path : path.Substring(0, slash);
+            string field = slash < 0 ? path : path.Substring(slash + 1);
+            string prefix = string.Equals(root, "Traveler", StringComparison.OrdinalIgnoreCase)
+                ? "corrected " : "speech ";
+            return $"Transcript / Speech{index} ({prefix}{FriendlyFieldName(field)})";
+        }
+
+        private static void AddDiscrepancyOption(
+            List<DiscrepancyOption> options, HashSet<string> labels,
+            string path, string label)
+        {
+            if (string.IsNullOrWhiteSpace(path) || string.IsNullOrWhiteSpace(label) ||
+                !labels.Add(label))
+                return;
+            options.Add(new DiscrepancyOption(path, label));
+        }
+
+        internal static List<DiscrepancyOption> GetDiscrepancyOptions(
+            Game::play.day.booth.Booth booth)
+        {
+            var options = new List<DiscrepancyOption>();
+            var labels = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var allPaths = GetAllPaths(booth);
+            foreach (string path in allPaths)
+            {
+                if (ShouldIncludeDiscrepancyPath(path))
+                    AddDiscrepancyOption(options, labels, path, path);
+            }
+
+            var env = booth?.engine?.env ?? booth?.get_boothEnv();
+            bool hasTraveler = env?.traveler != null || booth?.travelerEnt?.traveler != null;
+            var transcriptPaths = env?.transcriptFactPaths;
+            if (transcriptPaths != null && hasTraveler)
+            {
+                for (int i = 0; i < transcriptPaths.length; i++)
+                {
+                    string path = transcriptPaths[i]?.ToString();
+                    if (IsTranscriptFactPath(path))
+                        AddDiscrepancyOption(options, labels, path,
+                            TranscriptOptionLabel(i, path));
+                }
+            }
+
+            // If a paper has not opened its transcript page yet, its native
+            // fact array may still be empty. Resolve any SpeechN positions
+            // exposed by the paper definition through the same native API.
+            foreach (string path in allPaths)
+            {
+                if (!hasTraveler || !TryGetTranscriptPosition(path, out int index))
+                    continue;
+                string field = path.Substring(path.IndexOf('/') + 1);
+                try
+                {
+                    string mapped = env?.getTranscriptFactPath(field);
+                    if (IsTranscriptFactPath(mapped))
+                        AddDiscrepancyOption(options, labels, mapped,
+                            TranscriptOptionLabel(index, mapped));
+                }
+                catch (Exception)
+                {
+                }
+            }
+
+            return options.OrderBy(option => option.Label, StringComparer.Ordinal).ToList();
+        }
+
         private static int signatureTick;
         private static int signatureDay = -1;
         private static IntPtr signatureBooth;
@@ -397,7 +643,22 @@ namespace PapersPleaseIntegration.Patches
             signatureDay = booth?.day?.id ?? -1;
             signatureBooth = booth?.Pointer ?? IntPtr.Zero;
             signatureTraveler = travelerPointer;
-            signatureCache = string.Join("|", GetAllPaths(booth));
+            // Only changes to options exposed by match_discrepancy should
+            // re-register it. In particular, excluded plaques, keys, and
+            // bulletin navigation must not cause registration churn.
+            if (Plugin.debug_match_discrepancy_enum_schema)
+            {
+                signatureCache = "enum|" + string.Join("|", GetDiscrepancyOptions(booth)
+                    .Select(option => option.Label + "=>" + option.Path));
+            }
+            else
+            {
+                // Plain strings do not need a new schema when speech arrives.
+                // Keep the existing document/rule catalog refresh, but do not
+                // let excluded or transcript-only positions cause churn.
+                signatureCache = "strings|" + string.Join("|", GetAllPaths(booth)
+                    .Where(ShouldIncludeDiscrepancyPath));
+            }
             return signatureCache;
         }
 
@@ -504,6 +765,32 @@ namespace PapersPleaseIntegration.Patches
             if (string.IsNullOrWhiteSpace(requested))
                 return null;
 
+            // Enum mode exposes friendly transcript labels. Normalize both
+            // sides so the existing whitespace/case-insensitive argument
+            // handling also works for those labels.
+            var labeledOption = GetDiscrepancyOptions(booth).FirstOrDefault(option =>
+                string.Equals(NormalizeRequestedPath(option.Label), requested,
+                    StringComparison.OrdinalIgnoreCase));
+            if (labeledOption != null)
+                return labeledOption.Path;
+
+            // Also accept the old synthetic native spelling and translate it
+            // through the game's own transcriptFactPaths mapping.
+            if (TryGetTranscriptPosition(requested, out _))
+            {
+                string transcriptField = requested.Substring(requested.IndexOf('/') + 1);
+                try
+                {
+                    var env = booth?.engine?.env ?? booth?.get_boothEnv();
+                    string mapped = env?.getTranscriptFactPath(transcriptField);
+                    if (IsTranscriptFactPath(mapped))
+                        return mapped;
+                }
+                catch (Exception)
+                {
+                }
+            }
+
             if (TryResolvePassportCountryAlias(booth, requested, out string aliasTarget))
                 return aliasTarget;
 
@@ -586,11 +873,24 @@ namespace PapersPleaseIntegration.Patches
         internal static string GetPaperInspectableTags(
             Game::play.day.booth.Booth booth, Game::play.day.booth.Paper paper)
         {
-            var paths = new List<string>();
             string paperId = paper?.idWithIndex ?? paper?.def?.id;
             if (string.IsNullOrWhiteSpace(paperId))
                 return string.Empty;
 
+            bool isTranscript = string.Equals(paper.def?.id, "Transcript",
+                StringComparison.OrdinalIgnoreCase);
+            if (isTranscript)
+            {
+                // Use the same native mapping as match_discrepancy. In
+                // particular, never print synthetic Transcript/SpeechN tags.
+                return string.Join(", ", GetDiscrepancyOptions(booth)
+                    .Where(option => IsTranscriptFactPath(option.Path))
+                    .Select(option => option.Path)
+                    .Distinct(StringComparer.OrdinalIgnoreCase)
+                    .Select(path => $"[{path}]"));
+            }
+
+            var paths = new List<string>();
             string prefix = paperId + "/";
             try
             {
@@ -617,12 +917,6 @@ namespace PapersPleaseIntegration.Patches
             {
                 Plugin.Log.LogWarning($"Could not enumerate inspectable tags for {paperId}: {ex.Message}");
             }
-
-            // The transcript can be read from captured speech before its native
-            // page is exposed. Keep its stable inspectable tag in that case too.
-            if (paths.Count == 0 &&
-                string.Equals(paper.def?.id, "Transcript", StringComparison.OrdinalIgnoreCase))
-                paths.Add(prefix + "Speech");
 
             return string.Join(", ", paths.Distinct(StringComparer.OrdinalIgnoreCase)
                 .Select(path => $"[{path}]"));
@@ -816,10 +1110,11 @@ namespace PapersPleaseIntegration.Patches
             this.booth = booth;
         }
 
-        public override string Name => ActionNames.Normalize("Check discrepancy");
+        public override string Name => ActionNames.Normalize("Match discrepancy");
         protected override string Description =>
-            "Open inspection mode and compare two native inspectable paths entered as first and second.\n" +
+            "Open inspection mode and compare two inspectables entered as first and second.\n" +
             "For example: first=Booth/Clock, second=Passport/ExpirationDate.\n" +
+            "Transcript choices are labeled by speech position and fact, such as Transcript / Speech0 (speech purpose).\n" +
             "Inspectables that are always available (Counter group): " +
             InspectableCatalog.CounterInspectableTags;
 
@@ -829,13 +1124,13 @@ namespace PapersPleaseIntegration.Patches
             {
                 // The default remains a plain string so valid fields omitted
                 // from a temporarily visible catalog can still be typed. The
-                // debug flag opts into the complete current catalog as enums.
+                // debug flag opts into the filtered current catalog as enums.
                 JsonSchema pathSchema = QJS.Type(JsonSchemaType.String);
-                if (Plugin.debug_check_discrepancy_enum_schema)
+                if (Plugin.debug_match_discrepancy_enum_schema)
                 {
-                    var paths = InspectableCatalog.GetAllPaths(booth);
-                    if (paths.Count > 0)
-                        pathSchema = QJS.Enum(paths);
+                    var options = InspectableCatalog.GetDiscrepancyOptions(booth);
+                    if (options.Count > 0)
+                        pathSchema = QJS.Enum(options.Select(option => option.Label));
                 }
 
                 return new JsonSchema
@@ -963,7 +1258,7 @@ namespace PapersPleaseIntegration.Patches
                 registeredRulesPointer = rulesPointer;
                 registeredTravelerPointer = traveler?.Pointer ?? IntPtr.Zero;
                 registeredSignature = signature;
-                Plugin.Log.LogInfo("Registered player actions 'check_rules' and 'check_discrepancy'.");
+                Plugin.Log.LogInfo("Registered player actions 'check_rules' and 'match_discrepancy'.");
             }
             catch (Exception ex)
             {
@@ -993,7 +1288,7 @@ namespace PapersPleaseIntegration.Patches
                 return "intro reveal is visible";
             if (GiveBackActionManager.IsAwaitingNextTraveler)
                 return "waiting for the next traveller";
-            // Keep Check discrepancy registered during its own automatic
+            // Keep Match discrepancy registered during its own automatic
             // comparison so a newer request can replace the older one.
             return null;
         }
@@ -1010,7 +1305,7 @@ namespace PapersPleaseIntegration.Patches
                 NeuroActionHandler.UnregisterActions(registeredActions);
             if (hadActions && !string.IsNullOrWhiteSpace(reason))
                 Plugin.Log.LogInfo(
-                    $"Unregistered player actions 'check_rules' and 'check_discrepancy': {reason}.");
+                    $"Unregistered player actions 'check_rules' and 'match_discrepancy': {reason}.");
             registeredActions.Clear();
             registeredDayId = -1;
             registeredBoothPointer = IntPtr.Zero;

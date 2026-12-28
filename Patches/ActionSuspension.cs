@@ -113,7 +113,7 @@ namespace PapersPleaseIntegration.Patches
             ClockActionManager.Suspend();
             SpeechLogActionManager.Suspend();
             RulebookActionManager.Suspend();
-            // Keep Check discrepancy registered so a newer request can replace
+            // Keep Match discrepancy registered so a newer request can replace
             // the running automatic comparison. Its validation explicitly
             // permits replacement while this suspension is active.
             if (!InspectionModeManager.IsAutomaticComparisonActive)

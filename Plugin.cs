@@ -32,9 +32,9 @@ public class Plugin : BasePlugin
     // Start day as soon as the bulletin and megaphone are available.
     public static bool no_bulletin_check = false;
 
-    // Development toggle for the check_discrepancy action schema.
-    // False keeps the plain-string schema; true exposes all catalog paths as enums.
-    public static bool debug_check_discrepancy_enum_schema = false;
+    // Development toggle for the match_discrepancy action schema.
+    // False keeps the plain-string schema; true exposes the filtered catalog as enums.
+    public static bool debug_match_discrepancy_enum_schema = false;
 
     public override void Load()
     {
