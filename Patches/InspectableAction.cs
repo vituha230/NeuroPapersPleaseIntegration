@@ -1345,6 +1345,8 @@ namespace PapersPleaseIntegration.Patches
         private static string GetRegistrationBlockReason(
             Game::play.day.booth.Booth booth)
         {
+            if (ActionSuspension.IsForcedChoiceActive)
+                return "accepted forced choice is final";
             if (ActionSuspension.IsSuspended &&
                 !InspectionModeManager.IsAutomaticComparisonActive)
                 return "action suspension";

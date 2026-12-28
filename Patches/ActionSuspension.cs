@@ -1,3 +1,10 @@
+using System;
+using System.Collections.Generic;
+using System.Linq;
+using System.Reflection;
+using NeuroSdk.Actions;
+using NeuroSdk.Websocket;
+
 namespace PapersPleaseIntegration.Patches
 {
     // Temporarily removes the mod's normal player actions while a rulebook,
@@ -10,21 +17,24 @@ namespace PapersPleaseIntegration.Patches
         private static bool eventSuspended;
         private static bool dayEndSuspended;
         private static bool bombSuspended;
+        private static bool forcedChoiceActive;
 
         internal static bool IsSuspended =>
-            forcedSessionSuspended || eventSuspended || dayEndSuspended || bombSuspended;
+            forcedChoiceActive || forcedSessionSuspended || eventSuspended || dayEndSuspended || bombSuspended;
+
+        internal static bool IsForcedChoiceActive => forcedChoiceActive;
 
         // Bomb forces may execute their own choices while this flag is set,
         // but another kind of suspension always wins.
         internal static bool IsBombSuspended => bombSuspended;
         internal static bool HasNonBombSuspension =>
-            forcedSessionSuspended || eventSuspended || dayEndSuspended;
+            forcedChoiceActive || forcedSessionSuspended || eventSuspended || dayEndSuspended;
 
         // The border event suspends ordinary booth actions, but its dedicated
         // three-action attack window remains available. Other forced screens
         // still take priority over that window.
         internal static bool AllowsTerroristAttackActions =>
-            !forcedSessionSuspended && !dayEndSuspended && !bombSuspended;
+            !forcedChoiceActive && !forcedSessionSuspended && !dayEndSuspended && !bombSuspended;
 
         internal static void Suspend()
         {
@@ -43,6 +53,66 @@ namespace PapersPleaseIntegration.Patches
 
             forcedSessionSuspended = false;
             RestoreIfNeeded();
+        }
+
+        // A successful forced choice is final. Keep the suspension in place
+        // until InspectionModeManager ends the native inspection session, and
+        // remove every action currently known to the Neuro SDK, not just the
+        // actions owned by the decision window.
+        internal static void FinalizeForcedChoice()
+        {
+            if (forcedChoiceActive)
+                return;
+
+            forcedChoiceActive = true;
+            TerroristAttackActionManager.Cancel();
+            SuspendAll();
+            UnregisterAllRegisteredActions();
+            Plugin.Log.LogInfo("Forced choice accepted; normal actions remain suspended until the inspection session ends.");
+        }
+
+        internal static void EndForcedChoice()
+        {
+            if (!forcedChoiceActive)
+                return;
+
+            forcedChoiceActive = false;
+            if (!IsSuspended)
+                RestoreIfNeeded();
+        }
+
+        private static void UnregisterAllRegisteredActions()
+        {
+            try
+            {
+                // NeuroSdk.Unity 2.0.0 keeps this list private and exposes no
+                // enumeration API. The field is used by the SDK's own register
+                // and unregister methods, so it remains present in the injected
+                // managed assembly. Snapshot it before unregistering to avoid
+                // modifying the list while enumerating it.
+                FieldInfo field = typeof(NeuroActionHandler).GetField(
+                    "_currentlyRegisteredActions",
+                    BindingFlags.Static | BindingFlags.NonPublic);
+                object value = field?.GetValue(null);
+                if (!(value is IEnumerable<INeuroAction> registered))
+                {
+                    Plugin.Log.LogWarning("Could not snapshot the Neuro SDK action registry; normal action suspension is still active.");
+                    return;
+                }
+
+                INeuroAction[] actions = registered.ToArray();
+                if (actions.Length == 0)
+                    return;
+                if (WebsocketConnection.Instance == null)
+                    return;
+
+                NeuroActionHandler.UnregisterActions(actions);
+                Plugin.Log.LogInfo($"Forced choice final: unregistered {actions.Length} current action(s).");
+            }
+            catch (Exception ex)
+            {
+                Plugin.Log.LogWarning($"Could not unregister the complete Neuro SDK action set after a forced choice: {ex}");
+            }
         }
 
         internal static void SetEventSuspended(bool suspended)
@@ -115,8 +185,9 @@ namespace PapersPleaseIntegration.Patches
             RulebookActionManager.Suspend();
             // Keep Match discrepancy registered so a newer request can replace
             // the running automatic comparison. Its validation explicitly
-            // permits replacement while this suspension is active.
-            if (!InspectionModeManager.IsAutomaticComparisonActive)
+            // permits replacement while this suspension is active. A finalized
+            // forced choice is different: no later action may replace it.
+            if (forcedChoiceActive || !InspectionModeManager.IsAutomaticComparisonActive)
                 InspectableActionManager.Suspend();
             InspectionModeManager.Suspend();
             Plugin.Log.LogInfo("Suspended normal player actions while a forced session, border event, or day-end screen is active.");

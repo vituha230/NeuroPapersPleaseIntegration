@@ -172,6 +172,12 @@ namespace PapersPleaseIntegration.Patches
         internal static bool IsSessionActive => sessionActive;
         internal static bool IsAutomaticComparisonActive => automaticComparison;
 
+        // Keep poke generation paused from the first forced choice through
+        // native interrogation processing, not only while a window is visible.
+        internal static bool IsForcedChoiceActive =>
+            sessionActive && (decisionActive || decisionBusy || choiceBusy ||
+                (currentWindow != null && currentWindow.CurrentState != ActionWindow.State.Ended));
+
         [HarmonyPatch(typeof(Game::play.day.booth.Booth), "update")]
         [HarmonyPostfix]
         private static void TrackInspectionAction(Game::play.day.booth.Booth __instance)
@@ -299,6 +305,11 @@ namespace PapersPleaseIntegration.Patches
 
         internal static bool CanStartComparison(Game::play.day.booth.Booth booth)
         {
+            // A newer automatic comparison must not replace an accepted
+            // interrogation/do-nothing decision while that decision is processing.
+            if (ActionSuspension.IsForcedChoiceActive || decisionActive || decisionBusy)
+                return false;
+
             bool replacingAutomatic = automaticComparison && sessionActive;
             if (startBusy || (!replacingAutomatic && ActionSuspension.IsSuspended) ||
                 booth?.day == null ||
@@ -1223,6 +1234,15 @@ namespace PapersPleaseIntegration.Patches
                 return;
 
             decisionBusy = true;
+            choiceBusy = true;
+
+            // ActionWindowResponse ends the decision window before Execute.
+            // End it defensively for direct callers too, then make the accepted
+            // choice final by suspending and unregistering the complete action
+            // set before starting either completion routine.
+            EndCurrentWindow();
+            ActionSuspension.FinalizeForcedChoice();
+
             int generation = ++choiceGeneration;
             EnsureCoroutineHost();
             if (decision == "Do nothing")
@@ -1281,10 +1301,10 @@ namespace PapersPleaseIntegration.Patches
             if (!interrogateReady)
             {
                 Plugin.Log.LogWarning(
-                    "Inspection interrogation button did not become available; restoring the decision force.");
+                    "Inspection interrogation button did not become available after the accepted choice; ending the inspection without offering another choice.");
                 decisionActive = false;
-                decisionBusy = false;
-                CreateDecisionForce(comparisonText);
+                if (IsCurrent(generation))
+                    Finish();
                 yield break;
             }
 
@@ -1303,15 +1323,17 @@ namespace PapersPleaseIntegration.Patches
                 // set_open(false) tracker then ends the session and docks the
                 // rulebook. Do not force either one closed from the mod.
                 decisionActive = false;
-                decisionBusy = false;
+                // Keep decisionBusy set while native interrogation is processing.
+                // EndSession clears it when the native UI closes; until then a
+                // second forced choice and pokes remain blocked.
                 choiceBusy = true;
             }
             catch (Exception ex)
             {
-                Plugin.Log.LogWarning($"Inspection interrogation failed: {ex}");
+                Plugin.Log.LogWarning($"Inspection interrogation failed after the accepted choice: {ex}");
                 decisionActive = false;
-                decisionBusy = false;
-                CreateDecisionForce(comparisonText);
+                if (IsCurrent(generation))
+                    Finish();
             }
         }
 
@@ -1730,6 +1752,7 @@ namespace PapersPleaseIntegration.Patches
             if (!sessionActive && currentWindow == null)
             {
                 ResetAutomaticRequest();
+                ActionSuspension.EndForcedChoice();
                 return;
             }
 
@@ -1752,6 +1775,7 @@ namespace PapersPleaseIntegration.Patches
             rulebook = null;
             CloseRulebookAfterInspection(rulebookToClose);
             ActionSuspension.Resume();
+            ActionSuspension.EndForcedChoice();
             Plugin.Log.LogInfo("Inspection mode session ended.");
         }
 

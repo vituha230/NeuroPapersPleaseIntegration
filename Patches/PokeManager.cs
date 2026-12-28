@@ -84,8 +84,11 @@ namespace PapersPleaseIntegration.Patches
 
             bool attackActive = IsTerroristAttackActive(dayId);
             // The dedicated attack window keeps pokes enabled even though the
-            // ordinary border-event actions and dialogue are suspended.
-            bool suspended = !attackActive && ActionSuspension.IsSuspended;
+            // ordinary border-event actions and dialogue are suspended. An
+            // active/finalized inspection choice always wins over that exception.
+            bool suspended = InspectionModeManager.IsForcedChoiceActive ||
+                ActionSuspension.IsForcedChoiceActive ||
+                (!attackActive && ActionSuspension.IsSuspended);
             bool dayActive = IsDayActive(dayId);
             bool dialogueSuspended = !attackActive && IsDialogueActive(dayId);
             bool nextCalled = dayId >= 0 && StartDayActionManager.IsNextTravellerCalled(dayId);
@@ -166,6 +169,7 @@ namespace PapersPleaseIntegration.Patches
 
             int dayId = trackedDayId;
             if (dayId >= 0 && IsDayActive(dayId) &&
+                !InspectionModeManager.IsForcedChoiceActive &&
                 !ActionSuspension.IsSuspended && !IsDialogueActive(dayId) &&
                 ShouldPoke(dayId))
             {
@@ -401,6 +405,12 @@ namespace PapersPleaseIntegration.Patches
             if (dayId < 16)
                 return false;
             if (gamePaused)
+                return false;
+
+            // This check must precede the attack exception: a forced choice
+            // owns the player even if a border attack is also active.
+            if (InspectionModeManager.IsForcedChoiceActive ||
+                ActionSuspension.IsForcedChoiceActive)
                 return false;
 
             if (IsTerroristAttackActive(dayId))
